@@ -14,18 +14,18 @@
 
 use std::sync::Arc;
 
-use ai_memory_core::SessionId;
+use ai_memory_core::{PageId, SessionId};
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
 use super::api::session_owner_filter_for;
 use crate::state::WebState;
 use crate::templates::{
-    RetrievalHistoryHitRow, RetrievalHistoryView, RetrievalRecordRow, page_href, project_href,
-    retrievals_href, session_href,
+    RetrievalHistoryHitRow, RetrievalHistoryView, RetrievalRecordRow, history_href, page_href,
+    project_href, retrievals_href, session_href,
 };
 
 /// Records per page when the request names no `limit`.
@@ -69,9 +69,9 @@ pub(crate) async fn handler(
     Path((workspace, project, raw_session)): Path<(String, String, String)>,
     Query(query): Query<RetrievalsQuery>,
 ) -> Response {
+    let caller = super::caller_from_auth(auth, viewer);
     let owner = session_owner_filter_for(actor, auth);
-    let viewer = viewer.map(|axum::Extension(viewer)| viewer.user());
-    let scope = match super::resolve_read_scope(&state, viewer, &workspace, &project).await {
+    let scope = match super::resolve_read_scope(&state, caller, &workspace, &project).await {
         Ok(scope) => scope,
         Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
     };
@@ -99,13 +99,14 @@ pub(crate) async fn handler(
         .limit
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);
+    let offset = query.offset.unwrap_or(0);
     let page = match state
         .reader
         .retrieval_history_page(
             scope.workspace_id,
             scope.project_id,
             session_id,
-            i64::try_from(query.offset.unwrap_or(0)).unwrap_or(i64::MAX),
+            i64::try_from(offset).unwrap_or(i64::MAX),
             i64::try_from(limit).unwrap_or(i64::MAX),
         )
         .await
@@ -116,7 +117,14 @@ pub(crate) async fn handler(
 
     let total = u64::try_from(page.total).unwrap_or(0);
     let total_usize = usize::try_from(page.total).unwrap_or(usize::MAX);
-    let offset = query.offset.unwrap_or(0).min(total_usize.saturating_sub(1));
+    let last_offset = total_usize.saturating_sub(1) / limit * limit;
+    if total_usize > 0 && offset >= total_usize {
+        // Retention may have made a previously valid bookmark stale. Use this
+        // snapshot's total and a query-only location to keep the mount path.
+        return Redirect::temporary(&format!("?offset={last_offset}&limit={limit}"))
+            .into_response();
+    }
+    let offset = offset.min(total_usize);
     let shown = page.records.len();
     let records: Vec<RetrievalRecordRow> = page
         .records
@@ -140,15 +148,26 @@ pub(crate) async fn handler(
             hits: record
                 .hits
                 .into_iter()
-                .map(|hit| RetrievalHistoryHitRow {
-                    position: hit.position,
-                    page_href: page_href(&workspace, &project, &hit.page_path),
-                    page_path: hit.page_path,
-                    page_version: hit.page_version.unwrap_or_default(),
-                    relevance: hit
-                        .relevance
-                        .map_or_else(|| "—".to_string(), |v| format!("{v:.3}")),
-                    explanation: hit.explanation.unwrap_or_default(),
+                .map(|hit| {
+                    let version_href = hit
+                        .page_version
+                        .as_deref()
+                        .and_then(|version| version.parse::<PageId>().ok())
+                        .map(|version| {
+                            let history = history_href(&workspace, &project, &hit.page_path);
+                            format!("{history}?to={version}")
+                        });
+                    RetrievalHistoryHitRow {
+                        position: hit.position,
+                        page_href: page_href(&workspace, &project, &hit.page_path),
+                        page_path: hit.page_path,
+                        page_version: hit.page_version.unwrap_or_default(),
+                        version_href,
+                        relevance: hit
+                            .relevance
+                            .map_or_else(|| "—".to_string(), |v| format!("{v:.3}")),
+                        explanation: hit.explanation.unwrap_or_default(),
+                    }
                 })
                 .collect(),
         })
@@ -156,7 +175,6 @@ pub(crate) async fn handler(
 
     let base = retrievals_href(&workspace, &project, &session_id.to_string());
     let page_link = |offset: usize| format!("{base}?offset={offset}&limit={limit}");
-    let last_offset = total_usize.saturating_sub(1) / limit * limit;
     let view = RetrievalHistoryView {
         i18n: i18n.clone(),
         workspace: workspace.clone(),
@@ -190,7 +208,7 @@ pub(crate) async fn handler(
         records,
     };
     match view.render() {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => super::private_page(html),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

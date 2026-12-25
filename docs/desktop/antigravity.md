@@ -49,15 +49,21 @@ Official: <https://antigravity.google/docs/hooks/>
 - Events: `SessionStart` (once per new conversation, before the first model
   call; documented in the hook reference bundled with `agy` 1.4.0 and App
   2.24.0, absent from `agy` 1.3.0), `PreToolUse`, `PostToolUse` (matcher =
-  tool name regex: `run_command`, `view_file`, `write_to_file`,
-  `replace_file_content`, `grep_search`, `invoke_subagent`, …),
+  tool name regex: `run_command`, `view_file` / `read_file`, `write_to_file` /
+  `write_file`, `replace_file_content` / `edit_file`, `grep_search`,
+  `invoke_subagent`, …; `agy` 1.5.x renamed the 1.3.x file tools to
+  `read_file`, `write_file`, and `edit_file` with `Path`/`Content`/`Replacement`
+  arguments),
   `PreInvocation`, `PostInvocation` (around each model call), `Stop`
-  (`terminationReason`, `fullyIdle`). No event marks a conversation's end, and
-  none carries the user's prompt.
+  (`terminationReason`, `fullyIdle`). No event marks a conversation's end;
+  older builds carried no prompt field at all while newer builds add
+  `lastUserInput` on hook payloads, and `ai-memory` deliberately reads prompts
+  exclusively from `transcriptPath` (`USER_INPUT` steps keyed by `step_index`)
+  rather than `lastUserInput`.
 - Payload (stdin JSON, camelCase): `conversationId`, `workspacePaths`,
   **`transcriptPath`**, `artifactDirectoryPath`, `modelName`, plus
-  `toolCall`, `stepIdx`, etc. Handlers are shell commands with a `timeout`
-  (default 30s).
+  `toolCall`, `stepIdx`, `lastUserInput` (newer builds), etc. Handlers are shell
+  commands with a `timeout` (default 30s).
 - The payload names the transcript file:
   `<app_data_dir>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`
   where `<app_data_dir>` = `~/.gemini/antigravity` (2.0),
@@ -68,9 +74,16 @@ Official: <https://antigravity.google/docs/hooks/>
 capture likely already extends to IDE sessions, with the IDE distinguishable
 by its `transcriptPath` prefix (`antigravity-ide/brain/...`). Differences to
 handle: no `SessionEnd` event (a finished `Stop` is a turn checkpoint
-instead), no prompt in any payload (read from the transcript), older builds
-without `SessionStart` (the first turn's `PreInvocation` stands in), and `cwd`
-comes as `workspacePaths[]` rather than a single `cwd`. Needs a live
+instead, and when installed with `--capture-assistant` alongside server
+`capture_assistant = true`, `agy` 1.5+'s final `DONE` `PLANNER_RESPONSE.content`
+in the conversation transcript is sanitized and attached to that checkpoint
+`Stop` while `thinking` is never read; #2581), prompts read exclusively from
+`transcriptPath` (`USER_INPUT` steps
+keyed by `step_index`, preserving `operator_authored` `[profile]` provenance and
+per-step deduplication rather than reading `lastUserInput`), older builds
+without `SessionStart` (the first turn's `PreInvocation` stands in), and the
+project comes from `workspacePaths[0]`, not from `cwd`, which is the agent's
+command directory and follows a tool call out of the repository (#2888). Needs a live
 verification pass on the IDE. Implemented in 3.2
 ([#1415](https://github.com/akitaonrails/ai-memory/issues/1415),
 [#1416](https://github.com/akitaonrails/ai-memory/pull/1416)); see
@@ -94,6 +107,21 @@ been verified: its agent has never run on this machine.
 `USER_INPUT` step that holds the prompt, and keeps per-conversation state in
 `conversations/<conversationId>.db` (verified 2026-10-08). A watcher/poll importer over
 `brain/*/` is therefore possible as a fallback capture path.
+
+The native reader also scans the App and IDE `conversations/` directories for
+SQLite databases with verified workspace metadata. It imports visible
+`PLANNER_RESPONSE.content` and known execution records from the selected
+database's sibling JSONL log. It never imports `thinking`, system messages or
+unknown step types. A file target can be recovered from the fixed renderer
+header before the body; other absent arguments stay unavailable and capture
+exclusions can suppress the associated output. Protobuf-only
+`.pb` histories are still unsupported. User-event IDs remain unchanged when an
+older prompts-only import is replayed. Session boundary times remain derived
+from prompts when present, preserving retained replay identities even when
+newly supported model records predate the first prompt.
+Prompts without valid timestamps keep their previous prompt-only timestamp
+inheritance as well. The step types and renderer headers are observed JSONL
+shapes, not a versioned vendor API; unrecognized records are omitted.
 
 ## Plugin/extension surface
 

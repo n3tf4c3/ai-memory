@@ -74,6 +74,7 @@ async fn eval_reason_is_sanitized_before_pending_storage_with_legitimate_control
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -92,6 +93,7 @@ async fn eval_reason_is_sanitized_before_pending_storage_with_legitimate_control
                     body: "retain the checked workflow".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))

@@ -1,6 +1,7 @@
 //! OpenAI Chat Completions client (with `response_format` JSON schema for
 //! structured output).
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,13 +9,15 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+use crate::api_key_file::ApiKeyFile;
 use crate::error::{LlmError, LlmResult};
 use crate::provider::LlmProvider;
 use crate::response::{provider_error, response_json_limited};
 use reqwest::header::{HeaderName, HeaderValue};
 
 use crate::types::{
-    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort, Usage,
+    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort, StructuredResponse,
+    Usage,
 };
 
 /// Default OpenAI API base.
@@ -117,6 +120,9 @@ pub enum RequestDialect {
 pub struct OpenAiProvider {
     client: reqwest::Client,
     api_key: SecretString,
+    /// When set, the key comes from this file instead of `api_key`: read on
+    /// first use, re-read once after a `401` (see [`Self::post`]).
+    api_key_file: Option<ApiKeyFile>,
     base_url: String,
     model: String,
     dialect: RequestDialect,
@@ -166,6 +172,7 @@ impl OpenAiProvider {
         Ok(Self {
             client,
             api_key,
+            api_key_file: None,
             base_url: DEFAULT_BASE_URL.to_string(),
             model: model.into(),
             dialect: RequestDialect::Official,
@@ -185,6 +192,14 @@ impl OpenAiProvider {
     #[must_use]
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
+        self
+    }
+
+    /// Read the API key from `path` instead of the key given to
+    /// [`Self::new`], so a key rotated in the file reaches a running server.
+    #[must_use]
+    pub(crate) fn with_api_key_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.api_key_file = Some(ApiKeyFile::new(path));
         self
     }
 
@@ -395,8 +410,33 @@ struct OpenAiMessageResponse {
 
 #[derive(Debug, Deserialize)]
 struct OpenAiUsage {
-    prompt_tokens: u32,
-    completion_tokens: u32,
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+}
+
+impl OpenAiUsage {
+    fn reported(self) -> Option<Usage> {
+        Usage::from_counts(self.prompt_tokens, self.completion_tokens)
+    }
+}
+
+impl OpenAiResponse {
+    // A length stop is terminal for structured output, even when the
+    // partial JSON parses. Check before normalizing usage for health
+    // totals so an absent completion count stays distinct from zero.
+    fn check_structured_length(&self, model: &str) -> LlmResult<()> {
+        let reason = self
+            .choices
+            .first()
+            .and_then(|c| c.finish_reason.as_deref());
+        if is_length_truncated(reason) {
+            return Err(LlmError::TruncatedResponse {
+                model: model.to_owned(),
+                completion_tokens: self.usage.as_ref().and_then(|u| u.completion_tokens),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -440,31 +480,37 @@ impl LlmProvider for OpenAiProvider {
         schema: serde_json::Value,
         operation_id: LlmOperationId,
     ) -> LlmResult<serde_json::Value> {
+        Ok(self
+            .complete_structured_with_usage(request, schema, Some(operation_id))
+            .await?
+            .value)
+    }
+
+    async fn complete_structured_with_usage(
+        &self,
+        request: ChatRequest,
+        schema: serde_json::Value,
+        operation_id: Option<LlmOperationId>,
+    ) -> LlmResult<StructuredResponse> {
+        let operation_id = operation_id.unwrap_or_default();
         self.complete_structured(request, schema, operation_id)
             .await
     }
 }
 
 impl OpenAiProvider {
-    /// Plain chat completion that also reports the engine's
-    /// `finish_reason` for the first choice, so the openai-compat tolerant
-    /// path can classify a `length`-truncated response before trying to
-    /// parse it. The [`LlmProvider`] [`Self::complete_with_operation_id`]
-    /// path deliberately drops the field: prose cut at the token budget is
-    /// a normal outcome there, not an error.
-    pub(crate) async fn complete_with_operation_id_and_finish_reason(
+    /// The tolerant parser requests plain text but still needs complete JSON.
+    /// Ordinary prose completions may stop at the token budget.
+    pub(crate) async fn complete_for_tolerant_parser(
         &self,
         request: ChatRequest,
         operation_id: LlmOperationId,
-    ) -> LlmResult<(ChatResponse, Option<String>)> {
+    ) -> LlmResult<ChatResponse> {
         let response = self
             .post(&self.build_request(&request, None), operation_id)
             .await?;
-        let finish_reason = response
-            .choices
-            .first()
-            .and_then(|c| c.finish_reason.clone());
-        Ok((self.to_chat_response(response), finish_reason))
+        response.check_structured_length(&response.model)?;
+        Ok(self.to_chat_response(response))
     }
 
     async fn complete_structured(
@@ -472,7 +518,7 @@ impl OpenAiProvider {
         request: ChatRequest,
         mut schema: serde_json::Value,
         operation_id: LlmOperationId,
-    ) -> LlmResult<serde_json::Value> {
+    ) -> LlmResult<StructuredResponse> {
         // Strict-mode normalisation is an `Official` concern — compat
         // backends typically ignore `response_format` entirely and fall
         // back to "parse the first JSON object out of the text".
@@ -492,23 +538,7 @@ impl OpenAiProvider {
                 operation_id,
             )
             .await?;
-        // A `length` stop on a structured response means the engine hit
-        // its output budget before the JSON could finish (observed on
-        // vLLM-hosted Qwen3 with the thinking pass on). Surface a
-        // terminal, content-free error: a tolerant retry would just
-        // re-truncate and double the token spend, and a parse failure is
-        // the wrong class — nothing is wrong with the JSON, it is cut
-        // short.
-        let finish_reason = response
-            .choices
-            .first()
-            .and_then(|c| c.finish_reason.clone());
-        if is_length_truncated(finish_reason.as_deref()) {
-            return Err(LlmError::TruncatedResponse {
-                model: self.model.clone(),
-                completion_tokens: response.usage.as_ref().map(|u| u.completion_tokens),
-            });
-        }
+        response.check_structured_length(&self.model)?;
         // No content at all (missing, empty, or whitespace-only) is a
         // distinct terminal failure, not a JSON parse error: there is
         // nothing to parse and no retry can conjure output.
@@ -522,7 +552,10 @@ impl OpenAiProvider {
                 model: self.model.clone(),
             });
         };
-        serde_json::from_str::<serde_json::Value>(text).map_err(LlmError::from)
+        Ok(StructuredResponse {
+            value: serde_json::from_str(text)?,
+            usage: response.usage.and_then(OpenAiUsage::reported),
+        })
     }
 
     fn build_request<'a>(
@@ -616,10 +649,7 @@ impl OpenAiProvider {
             .unwrap_or_default();
         ChatResponse {
             text,
-            usage: response.usage.map(|u| Usage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-            }),
+            usage: response.usage.and_then(OpenAiUsage::reported),
             model: response.model,
         }
     }
@@ -629,13 +659,49 @@ impl OpenAiProvider {
         body: &B,
         operation_id: LlmOperationId,
     ) -> LlmResult<OpenAiResponse> {
+        let resp = match &self.api_key_file {
+            None => self.send(body, &operation_id, &self.api_key).await?,
+            Some(file) => {
+                let key = file.current().await?;
+                let resp = self.send(body, &operation_id, &key).await?;
+                // One retry, and only when the file now holds a different
+                // key: a file still holding the rejected key returns the
+                // 401 as is, so a stale token never loops.
+                if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+                    resp
+                } else {
+                    match file.rotated(&key).await {
+                        Ok(Some(rotated)) => self.send(body, &operation_id, &rotated).await?,
+                        Ok(None) => resp,
+                        // The 401 is the failure to report; an unreadable
+                        // file mid-rewrite is only why it was not retried.
+                        Err(error) => {
+                            tracing::warn!(%error, "API key file not re-read after a 401");
+                            resp
+                        }
+                    }
+                }
+            }
+        };
+        if !resp.status().is_success() {
+            return Err(provider_error(resp).await);
+        }
+        response_json_limited::<OpenAiResponse>(resp).await
+    }
+
+    async fn send<B: Serialize>(
+        &self,
+        body: &B,
+        operation_id: &LlmOperationId,
+        api_key: &SecretString,
+    ) -> LlmResult<reqwest::Response> {
         let url = normalize_openai_base(&self.base_url, "chat/completions");
         debug!(url, "POST openai");
         let builder = self
             .client
             .post(&url)
             .timeout(self.timeout)
-            .bearer_auth(self.api_key.expose_secret())
+            .bearer_auth(api_key.expose_secret())
             .header("content-type", "application/json");
         // Both header layers go on in one `apply`, which replaces per name.
         // Adding them separately with `RequestBuilder::header` would *append*
@@ -658,7 +724,7 @@ impl OpenAiProvider {
                     }
                 }
                 if self.request_metadata_headers {
-                    insert_request_metadata(&mut headers, &operation_id);
+                    insert_request_metadata(&mut headers, operation_id);
                 }
                 headers.apply(builder)
             }
@@ -680,11 +746,7 @@ impl OpenAiProvider {
                 headers.apply(builder)
             }
         };
-        let resp = request.json(body).send().await?;
-        if !resp.status().is_success() {
-            return Err(provider_error(resp).await);
-        }
-        response_json_limited::<OpenAiResponse>(resp).await
+        Ok(request.json(body).send().await?)
     }
 }
 

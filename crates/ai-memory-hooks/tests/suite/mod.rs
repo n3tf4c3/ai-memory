@@ -4,8 +4,10 @@
 
 mod escaped_json_secret;
 mod idle_end;
+mod powershell_codex_tool_cwd;
 mod powershell_home;
 mod powershell_marker_aliases;
 mod powershell_server_routed;
 mod powershell_spool;
 mod powershell_utf8;
+mod trust_class;

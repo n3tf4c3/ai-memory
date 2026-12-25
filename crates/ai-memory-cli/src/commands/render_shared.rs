@@ -42,12 +42,21 @@ use crate::commands::path_util::strip_windows_verbatim_prefix;
 /// the stop script the same way, and the server reads the error from the
 /// payload.
 ///
+/// `Interrupt` runs instead of `Stop` when a turn is interrupted, which `Stop`
+/// does not fire for (same page, Stop); it exists since v2.1.335 and says who
+/// stopped the turn in `source` (`user`, `session` or `system`) and what ended
+/// it in `reason` (<https://code.claude.com/docs/en/changelog>, v2.1.335). It
+/// reuses the stop script the same way, and the server reads both from the
+/// payload. A Claude Code older than v2.1.335 ignores an event it does not
+/// know with a settings warning at every launch, so `install-hooks` leaves
+/// `Interrupt` out for one (`claude_version`, #3062).
+///
 /// Adding a hook event means updating this list AND adding the matching `.sh`
 /// and `.ps1` files under `hooks/claude-code/` (a reused script like
 /// post-tool-use needs no new file). Agents with different vocabularies keep
 /// their own event arrays below. The install-hooks parity test fails if a
 /// bundle drifts.
-pub(crate) const CLAUDE_CODE_EVENTS: [(&str, &str); 11] = [
+pub(crate) const CLAUDE_CODE_EVENTS: [(&str, &str); 12] = [
     ("SessionStart", "session-start.sh"),
     ("UserPromptSubmit", "user-prompt-submit.sh"),
     ("PreToolUse", "pre-tool-use.sh"),
@@ -56,6 +65,7 @@ pub(crate) const CLAUDE_CODE_EVENTS: [(&str, &str); 11] = [
     ("PreCompact", "pre-compact.sh"),
     ("Stop", "stop.sh"),
     ("StopFailure", "stop.sh"),
+    ("Interrupt", "stop.sh"),
     ("SessionEnd", "session-end.sh"),
     // Subagent boundaries — let the server seed/forget a subagent session id so
     // `drop_subagent_captures` can drop the whole nested session (Claude Code +
@@ -84,9 +94,31 @@ pub(crate) const GROK_EVENTS: [(&str, &str); 9] = [
 /// leaving room for a slow local spool fsync without making other hooks wait.
 pub(crate) const CLAUDE_SESSION_END_TIMEOUT_SECS: u64 = 15;
 
-/// Kimi Code lifecycle events ai-memory hooks: Claude Code's events
-/// (`CLAUDE_CODE_EVENTS`), `PostToolUseFailure` and `StopFailure` included,
-/// plus `Interrupt`. Kimi Code fires `PostToolUse` on successful calls only
+/// Timeout for the events that may fetch a handoff or deliver the profile
+/// digest overnight: SessionStart, UserPromptSubmit, and PreCompact.
+pub(crate) const CLAUDE_SESSION_START_TIMEOUT_SECS: u64 = 30;
+
+/// Default timeout for the tool, turn-end, and subagent events.
+pub(crate) const CLAUDE_HOOK_TIMEOUT_SECS: u64 = 10;
+
+/// The timeout `install-hooks` writes for one Claude Code event, in seconds.
+///
+/// Without a settings-file value Claude Code applies a 600-second default.
+/// A starved host can then hold a tool call for minutes even though the hook
+/// itself budgets 200 ms, which is what issue #2621 measured. A value the
+/// spool design can absorb is enough: the harness kills the one slow hook,
+/// and every other event still reaches the server.
+fn claude_hook_timeout_secs(event: &str) -> u64 {
+    match event {
+        "SessionStart" | "UserPromptSubmit" | "PreCompact" => CLAUDE_SESSION_START_TIMEOUT_SECS,
+        "SessionEnd" => CLAUDE_SESSION_END_TIMEOUT_SECS,
+        _ => CLAUDE_HOOK_TIMEOUT_SECS,
+    }
+}
+
+/// Kimi Code lifecycle events ai-memory hooks: the same twelve events as Claude
+/// Code (`CLAUDE_CODE_EVENTS`), `PostToolUseFailure`, `StopFailure`, and
+/// `Interrupt` included. Kimi Code fires `PostToolUse` on successful calls only
 /// and reports failures separately. The failure entry reuses the
 /// post-tool-use script: the server aliases `PostToolUseFailure` to
 /// `PostToolUse` and reads the outcome from the payload.
@@ -127,7 +159,8 @@ pub(crate) const KIMI_CODE_EVENTS: [(&str, &str); 12] = [
 /// its native camelCase one — this lets it free-ride on the same key-based
 /// payload extraction as Claude Code/Codex/Zcode (see `tool_observation_metadata`
 /// in `capture_policy.rs`) rather than needing a dedicated parser (#1040).
-/// Same vocabulary as `KIMI_CODE_EVENTS` and `CLAUDE_CODE_EVENTS`, including
+/// Same PascalCase vocabulary as `CLAUDE_CODE_EVENTS` (minus `StopFailure` and
+/// `Interrupt`), including
 /// `PostToolUseFailure`, which Copilot (per
 /// <https://docs.github.com/en/copilot/reference/hooks-configuration>) fires
 /// instead of `PostToolUse` when a tool call errors — the server already
@@ -301,6 +334,61 @@ pub(crate) const QWEN_CODE_EVENTS: [(&str, &str); 11] = [
     ("SubagentStart", "subagent-start.sh"),
     ("SubagentStop", "subagent-stop.sh"),
 ];
+
+/// MiniMax Code lifecycle events ai-memory hooks, as declared in the
+/// `hooks/hooks.json` of the local plugin `install-hooks --agent mcode`
+/// writes. Each pair is `(event-name-in-hooks.json, native hook-event script
+/// stem)`; mcode has no script bundle, so the `.sh` name only carries the
+/// event token the native command is rendered with.
+///
+/// mcode 0.8.3 accepts Claude Code's vocabulary in a `.claude-plugin`
+/// package (`SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`,
+/// `PermissionRequest`, `PostToolUse`, `SubagentStart`, `SubagentStop`,
+/// `Stop`, `PreCompact`, `PostCompact`; `@minimax-ai/code`
+/// `chunks/chunk-THW4GV6G.js`). `PermissionRequest` carries nothing to
+/// remember and `PostCompact` has no native hook event, so neither is wired.
+/// Subagent events arrive under the parent session's id, as Claude Code's
+/// do. `SessionEnd` fires when a session is archived or after 30 idle
+/// minutes in a process that is still running, so a short-lived run closes
+/// with `ai-memory finalize-session --agent mcode`.
+pub(crate) const MCODE_EVENTS: [(&str, &str); 9] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("PreCompact", "pre-compact.sh"),
+    ("Stop", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+    ("SubagentStart", "subagent-start.sh"),
+    ("SubagentStop", "subagent-stop.sh"),
+];
+
+/// JetBrains Junie CLI lifecycle events ai-memory hooks. Each pair is
+/// `(event-name-in-$JUNIE_HOME/config.json, native hook-event script stem)`;
+/// Junie has no script bundle, so the `.sh` name only carries the event token
+/// the native command is rendered with.
+///
+/// Junie CLI documents `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+/// `PostToolUse`, `Stop`, `StopFailure`, and `SessionEnd` (plus `ModelResolve`
+/// and `PermissionRequest`, which do not carry memory data). `StopFailure`
+/// follows Claude Code's wire protocol and maps to `stop`. Junie fires no
+/// `PreCompact` event, though `SessionStart` fires with `source: "compact"`.
+pub(crate) const JUNIE_EVENTS: [(&str, &str); 7] = [
+    ("SessionStart", "session-start.sh"),
+    ("UserPromptSubmit", "user-prompt-submit.sh"),
+    ("PreToolUse", "pre-tool-use.sh"),
+    ("PostToolUse", "post-tool-use.sh"),
+    ("Stop", "stop.sh"),
+    ("StopFailure", "stop.sh"),
+    ("SessionEnd", "session-end.sh"),
+];
+
+/// Seconds MiniMax Code waits for one ai-memory hook. mcode reads a
+/// handler's `timeout` as whole seconds from 1 to 10 and rejects any other
+/// value as `HOOK_SCHEMA_INVALID`, dropping the handler; without one it
+/// waits 5 (mcode 0.8.3). The ceiling leaves `SessionStart` room to fetch a
+/// handoff, which a killed hook would claim without delivering.
+pub(crate) const MCODE_HOOK_TIMEOUT_SECS: u64 = 10;
 
 /// Seconds Muse waits for one ai-memory hook. Muse reads `timeout` in
 /// seconds, like the Claude Code plugins it loads. The capture POST is
@@ -794,9 +882,9 @@ function captureGlobsIntersect(left: string[], right: string[]): boolean { const
 function captureMatchGlobs(paths: string[], config: CaptureConfig): boolean | undefined { const budget = { work: 0 }; for (const path of paths) { if (/[\[\]{}()!]/.test(path)) return undefined; const readings = captureAllReadings(captureResolve(path, config.base, config.windowsHost), config.windowsHost); if (!readings) return undefined; for (const candidate of readings) { const match = captureMatchCandidate(candidate, true, config, budget); if (match !== false) return match; } } return false; }
 function captureMatchCandidate(raw: { path: string; windows: boolean }, toolGlob: boolean, config: CaptureConfig, budget: { work: number }): boolean | undefined { const candidate = { path: captureFold(raw.path), windows: raw.windows }; const glob = /[*?]/.test(candidate.path); const directory = toolGlob && !glob; for (const pattern of config.patterns) { if (candidate.windows !== pattern.windows) continue; const insensitive = toolGlob || pattern.windows || captureFoldCase; const under = captureStartsWith(candidate.path, pattern.prefix, insensitive); if (!under && !glob && !directory) continue; if (under) { const directory = pattern.directory ? captureGlob(pattern.directory, candidate.path, insensitive, budget) : false; if (directory !== false) return directory; const match = captureGlob(pattern.path, candidate.path, insensitive, budget); if (match !== false) return match; } if (glob) { const reaches = captureGlobstarReaches(candidate.path, pattern.prefix, insensitive, budget); if (reaches !== false) return reaches; } if (directory) { const below = captureGlobBelow(pattern.path, candidate.path, insensitive, budget); if (below !== false) return below; } } return false; }
 function captureGlobstarReaches(glob: string, prefix: string, insensitive: boolean, budget: { work: number }): boolean | undefined { const star = glob.indexOf("**"); if (star < 0) return captureGlobReaches(glob, prefix, insensitive, budget); const slash = glob.lastIndexOf("/", star); const head = slash < 0 ? "" : glob.slice(0, slash); const depth = head.split("/").filter(Boolean).length; let seen = 0; let offset = 0; for (const part of prefix.split("/")) { if (seen === depth) break; offset += part.length; if (part) seen++; if (seen < depth) offset++; } if (seen < depth) return captureGlobReaches(glob, prefix, insensitive, budget); return captureGlob(head, prefix.slice(0, offset), insensitive, budget); }
-function captureTool(payload: Record<string, unknown>): { family: CaptureProtocol["tool_family"]; paths?: string[]; extraction: CaptureProtocol["extraction_state"]; callID?: string; command?: string | string[]; shell?: boolean; powershell?: boolean; inline?: boolean; workdir?: string; globs?: boolean; reader?: boolean; search?: { roots: string[]; patterns: string[] }; patch?: string[]; readings?: string[] } { const name = typeof payload.tool === "string" ? payload.tool.toLowerCase() : ""; const args = payload.args as Record<string, unknown> | undefined; const call = ["tool_use_id","toolUseId","tool_call_id","toolCallId","call_id","callId","callID"].map((k) => payload[k]).find((v): v is string => typeof v === "string" && /^[A-Za-z0-9_.-]{1,128}$/.test(v)); if (CAPTURE_SEARCH_TOOLS.includes(name)) return { family: "search-list", extraction: "not-applicable", callID: call, search: captureSearchScope(name, args) }; if (CAPTURE_NON_FILE_TOOLS.includes(name)) { const workdir = ["workdir","dir_path","directory"].map((k) => args?.[k]).find((v) => v !== undefined); return { family: "non-file", extraction: "extracted", callID: call, command: captureShellCommand(args), shell: name !== "web_search", powershell: name === "powershell", inline: CAPTURE_INLINE_CODE_TOOLS.includes(name), workdir: typeof workdir === "string" && workdir.trim() ? workdir : undefined }; } if (!CAPTURE_FILE_TOOLS.includes(name)) return { family: "unknown", extraction: "extracted", callID: call, reader: CAPTURE_OUTPUT_READER_TOOLS.includes(name) }; const direct = (o: any): string[] | undefined => { if (!o || typeof o !== "object") return undefined; const r: string[] = []; for (const k of ["file_path","filePath","path","absolute_path","AbsolutePath","notebook_path","TargetFile"]) if (k in o) { if (typeof o[k] !== "string") return undefined; r.push(o[k]); } if ("paths" in o) { if (!Array.isArray(o.paths) || o.paths.some((x: unknown) => typeof x !== "string")) return undefined; r.push(...o.paths); } return r.length && r.length <= CAPTURE_MAX_CANDIDATES ? r : undefined; }; let paths = direct(args); if (["multi_edit","multiedit","replace_all"].includes(name)) { const entries = args?.edits ?? args?.replacements; if (!Array.isArray(entries) || !entries.length || entries.length > CAPTURE_MAX_CANDIDATES) paths = undefined; else { paths = paths ?? []; for (const entry of entries) { const more = direct(entry); if (!more || paths.length + more.length > CAPTURE_MAX_CANDIDATES) { paths = undefined; break; } paths.push(...more); } } } if (name === "read_many_files" && args && "include" in args) { const include = args.include; if (!Array.isArray(include) || include.some((x: unknown) => typeof x !== "string") || (paths?.length ?? 0) + include.length > CAPTURE_MAX_CANDIDATES) paths = undefined; else paths = [...(paths ?? []), ...(include as string[])]; } if ((name === "read" || name === "fs_read") && args && "operations" in args) { const entries = args.operations; if (!Array.isArray(entries) || !entries.length || entries.length > CAPTURE_MAX_CANDIDATES) paths = undefined; else { paths = paths ?? []; for (const entry of entries) { const more = direct(entry); if (!more || paths.length + more.length > CAPTURE_MAX_CANDIDATES) { paths = undefined; break; } paths.push(...more); } } } if (!paths || !paths.length || paths.some((p) => !p.trim() || [...p].length > CAPTURE_MAX_PATH_CHARS)) return { family: "file", extraction: "missing-or-malformed", callID: call, patch: capturePatchPaths(name, payload.args) }; const agent = typeof AGENT === "string" ? AGENT : ""; const readings = agent === "omp" ? captureOmpReadings(paths, CAPTURE_OMP_PATH_TOOLS.includes(name)) : agent === "pi" ? paths.map(capturePiExpand).filter((p): p is string => p !== undefined) : []; if (!readings) return { family: "file", extraction: "missing-or-malformed", callID: call }; return { family: "file", paths, readings, extraction: "extracted", callID: call, globs: name === "read_many_files" }; }
+function captureTool(payload: Record<string, unknown>): { family: CaptureProtocol["tool_family"]; paths?: string[]; extraction: CaptureProtocol["extraction_state"]; callID?: string; command?: string | string[]; shell?: boolean; powershell?: boolean; inline?: boolean; workdir?: string; globs?: boolean; reader?: boolean; search?: { roots: string[]; patterns: string[] }; patch?: string[]; readings?: string[] } { const name = typeof payload.tool === "string" ? payload.tool.toLowerCase() : ""; const args = payload.args as Record<string, unknown> | undefined; const call = ["tool_use_id","toolUseId","tool_call_id","toolCallId","call_id","callId","callID"].map((k) => payload[k]).find((v): v is string => typeof v === "string" && /^[A-Za-z0-9_.-]{1,128}$/.test(v)); if (CAPTURE_SEARCH_TOOLS.includes(name)) return { family: "search-list", extraction: "not-applicable", callID: call, search: captureSearchScope(name, args) }; if (CAPTURE_NON_FILE_TOOLS.includes(name)) { const workdir = ["workdir","dir_path","directory"].map((k) => args?.[k]).find((v) => v !== undefined); return { family: "non-file", extraction: "extracted", callID: call, command: captureShellCommand(args), shell: name !== "web_search", powershell: name === "powershell", inline: CAPTURE_INLINE_CODE_TOOLS.includes(name), workdir: typeof workdir === "string" && workdir.trim() ? workdir : undefined }; } if (!CAPTURE_FILE_TOOLS.includes(name)) return { family: "unknown", extraction: "extracted", callID: call, reader: CAPTURE_OUTPUT_READER_TOOLS.includes(name) }; const direct = (o: any): string[] | undefined => { if (!o || typeof o !== "object") return undefined; const r: string[] = []; for (const k of ["file_path","filePath","path","Path","absolute_path","AbsolutePath","notebook_path","TargetFile"]) if (k in o) { if (typeof o[k] !== "string") return undefined; r.push(o[k]); } if ("paths" in o) { if (!Array.isArray(o.paths) || o.paths.some((x: unknown) => typeof x !== "string")) return undefined; r.push(...o.paths); } return r.length && r.length <= CAPTURE_MAX_CANDIDATES ? r : undefined; }; let paths = direct(args); if (["multi_edit","multiedit","replace_all"].includes(name)) { const entries = args?.edits ?? args?.replacements; if (!Array.isArray(entries) || !entries.length || entries.length > CAPTURE_MAX_CANDIDATES) paths = undefined; else { paths = paths ?? []; for (const entry of entries) { const more = direct(entry); if (!more || paths.length + more.length > CAPTURE_MAX_CANDIDATES) { paths = undefined; break; } paths.push(...more); } } } if (name === "read_many_files" && args && "include" in args) { const include = args.include; if (!Array.isArray(include) || include.some((x: unknown) => typeof x !== "string") || (paths?.length ?? 0) + include.length > CAPTURE_MAX_CANDIDATES) paths = undefined; else paths = [...(paths ?? []), ...(include as string[])]; } if ((name === "read" || name === "fs_read") && args && "operations" in args) { const entries = args.operations; if (!Array.isArray(entries) || !entries.length || entries.length > CAPTURE_MAX_CANDIDATES) paths = undefined; else { paths = paths ?? []; for (const entry of entries) { const more = direct(entry); if (!more || paths.length + more.length > CAPTURE_MAX_CANDIDATES) { paths = undefined; break; } paths.push(...more); } } } if (!paths || !paths.length || paths.some((p) => !p.trim() || [...p].length > CAPTURE_MAX_PATH_CHARS)) return { family: "file", extraction: "missing-or-malformed", callID: call, patch: capturePatchPaths(name, payload.args) }; const agent = typeof AGENT === "string" ? AGENT : ""; const readings = agent === "omp" ? captureOmpReadings(paths, CAPTURE_OMP_PATH_TOOLS.includes(name)) : agent === "pi" ? paths.map(capturePiExpand).filter((p): p is string => p !== undefined) : []; if (!readings) return { family: "file", extraction: "missing-or-malformed", callID: call }; return { family: "file", paths, readings, extraction: "extracted", callID: call, globs: name === "read_many_files" }; }
 // Where a search/list tool reads, for the cross-checkout lookup: its directory and file arguments, a glob tool's `pattern`, and a content search's file filters (a grep `pattern` is a regular expression). Undefined when one is not a string; mirrors `search_scope`.
-function captureSearchScope(name: string, args: unknown): { roots: string[]; patterns: string[] } | undefined { if (args === undefined || args === null) return { roots: [], patterns: [] }; if (typeof args !== "object" || Array.isArray(args)) return undefined; const o = args as Record<string, unknown>; const roots: string[] = []; const patterns: string[] = []; for (const k of ["file_path","filePath","path","absolute_path","AbsolutePath","notebook_path","TargetFile","dir_path","directory","DirectoryPath","SearchDirectory","SearchPath"]) if (k in o) { if (typeof o[k] !== "string") return undefined; roots.push(o[k] as string); } if ("paths" in o) { if (!Array.isArray(o.paths) || o.paths.some((x: unknown) => typeof x !== "string")) return undefined; roots.push(...(o.paths as string[])); } for (const k of [...(["glob","find","find_by_name"].includes(name) ? ["pattern","Pattern"] : []), "glob","include","file_pattern","file_glob","Includes"]) { if (!(k in o)) continue; const v = o[k]; if (typeof v === "string") patterns.push(v); else if (Array.isArray(v) && v.every((x) => typeof x === "string")) patterns.push(...(v as string[])); else return undefined; } return roots.length + patterns.length <= CAPTURE_MAX_CANDIDATES && [...roots, ...patterns].every((p) => p.trim() && [...p].length <= CAPTURE_MAX_PATH_CHARS) ? { roots, patterns } : undefined; }
+function captureSearchScope(name: string, args: unknown): { roots: string[]; patterns: string[] } | undefined { if (args === undefined || args === null) return { roots: [], patterns: [] }; if (typeof args !== "object" || Array.isArray(args)) return undefined; const o = args as Record<string, unknown>; const roots: string[] = []; const patterns: string[] = []; for (const k of ["file_path","filePath","path","Path","absolute_path","AbsolutePath","notebook_path","TargetFile","dir_path","directory","DirectoryPath","SearchDirectory","SearchPath"]) if (k in o) { if (typeof o[k] !== "string") return undefined; roots.push(o[k] as string); } if ("paths" in o) { if (!Array.isArray(o.paths) || o.paths.some((x: unknown) => typeof x !== "string")) return undefined; roots.push(...(o.paths as string[])); } for (const k of [...(["glob","find","find_by_name"].includes(name) ? ["pattern","Pattern"] : []), "glob","include","file_pattern","file_glob","Includes"]) { if (!(k in o)) continue; const v = o[k]; if (typeof v === "string") patterns.push(v); else if (Array.isArray(v) && v.every((x) => typeof x === "string")) patterns.push(...(v as string[])); else return undefined; } return roots.length + patterns.length <= CAPTURE_MAX_CANDIDATES && [...roots, ...patterns].every((p) => p.trim() && [...p].length <= CAPTURE_MAX_PATH_CHARS) ? { roots, patterns } : undefined; }
 // The files an `apply_patch` patch names in its Add/Update/Delete File and Move to headers, for the cross-checkout lookup only; mirrors `patch_paths`.
 function capturePatchPaths(name: string, args: unknown): string[] | undefined { if (name !== "apply_patch" && name !== "patch") return undefined; const o = args as Record<string, unknown> | undefined; const text = typeof args === "string" ? args : o && typeof o === "object" ? ["command","patch","patchText","input"].map((k) => o[k]).find((v): v is string => typeof v === "string") : undefined; if (text === undefined) return undefined; const paths: string[] = []; for (const line of text.split(/\r?\n/)) { const trimmed = line.trimStart(); const header = ["*** Add File:","*** Update File:","*** Delete File:","*** Move to:"].find((h) => trimmed.startsWith(h)); if (!header) continue; const path = trimmed.slice(header.length).trim(); if (!path || [...path].length > CAPTURE_MAX_PATH_CHARS || paths.length === CAPTURE_MAX_CANDIDATES) return undefined; paths.push(path); } return paths.length ? paths : undefined; }
 // The other files an OMP `read` or `write` path can name: every part of it before a `:` or `?`, since OMP reads `secrets.env:1-20` as `secrets.env`, `archive.zip:dir/file` as the archive, `app.db:users:42` as the database and `data.json?q=.x` as the file whenever no file has the full name; a Windows root prefix's `?` and `:` (`\\?\`, `\\.\`, `C:`) end no part, and past the candidate bound it proves nothing (undefined). Mirrors `omp_path_readings`.
@@ -874,8 +962,9 @@ function captureFoldSegments(parts: string[], rooted: boolean): string[] { const
 function captureFileRelative(target: string, base: string, checkout: string, windowsHost: boolean): { path: string } | { skipped: string } { const own = captureFileParts(target, windowsHost); const from = captureFileParts(base, windowsHost); const joined = own.prefix ? own : { prefix: from.prefix, rooted: own.rooted || from.rooted, segments: own.rooted ? own.segments : captureFoldSegments([...from.segments, ...own.segments], from.rooted) }; const root = captureFileParts(checkout, windowsHost); if (joined.prefix !== root.prefix || joined.rooted !== root.rooted || root.segments.some((segment, index) => joined.segments[index] !== segment)) return { skipped: "outside_checkout" }; const key = joined.segments.slice(root.segments.length).join("/"); return captureFileKey(key) ? { path: key } : { skipped: "refused" }; }
 // The file an OMP `read` or `write` path names (`captureOmpReadings`), as OMP resolves it: the full name when a file has it, else the longest part before a `:` or `?` that names one (`src/app.ts:5-9` is `src/app.ts`, `vault.zip:notes/a.md` the archive), else the full name; any other path is itself.
 function captureOmpTarget(path: string, readings: string[] | undefined, base: string): string { if (!readings?.length || captureExists(resolve(base, path))) return path; for (let i = readings.length - 1; i >= 0; i--) if (captureExists(resolve(base, readings[i]))) return readings[i]; return path; }
+// Pi always uses its normalized path, even if the literal spelling also exists. Only OMP uses existence to choose a reading.
 // The reserved `_ai_memory_file` field of a kept file-tool post (#1843): the one file the call names, relative to the checkout root of the lexical cwd, or why it has none; undefined when the call names no single file. An event without a cwd has no checkout to key the path to, so it is `no_checkout` rather than an absent field, which the server would count as an older client. The key is relative to the event's own checkout: these integrations do not reroute a tool event into the checkout an absolute target names, as the native `tool_location_routing_cwd` does, so such a target is `outside_checkout` here. Lexical like the policy, so a symlinked cwd is not resolved, and relative to the nearest `.git` rather than the marker, so two worktrees produce the same key. The path rules follow the OS the plugin runs on, as the native client's `Path` does, not the cwd's spelling (a POSIX `//home/u` is no share), and the base is the cwd as spelled, not the policy's Windows respelling (`\\?\C:\repo` stays verbatim); mirrors `file_path_field`.
-function captureFileField(tool: CaptureTool, cwd: string | undefined): { version: 1; path?: string; skipped?: string } | undefined { const targets = tool.paths ?? tool.patch; if (tool.family !== "file" || targets?.length !== 1 || tool.globs) return undefined; const base = cwd && resolve(cwd); const root = base ? captureCheckoutRoot(base) : undefined; return { version: 1, ...(root === undefined ? { skipped: "no_checkout" } : captureFileRelative(captureOmpTarget(targets[0], tool.readings, base), base, root, typeof process !== "undefined" && process.platform === "win32")) }; }
+function captureFileField(tool: CaptureTool, cwd: string | undefined): { version: 1; path?: string; skipped?: string } | undefined { const targets = tool.paths ?? tool.patch; if (tool.family !== "file" || targets?.length !== 1 || tool.globs) return undefined; const base = cwd && resolve(cwd); const root = base ? captureCheckoutRoot(base) : undefined; const agent: string = typeof AGENT === "string" ? AGENT : ""; return { version: 1, ...(root === undefined ? { skipped: "no_checkout" } : captureFileRelative(agent === "pi" ? (tool.readings?.[0] ?? targets[0]) : captureOmpTarget(targets[0], tool.readings, base), base, root, typeof process !== "undefined" && process.platform === "win32")) }; }
 function capturePolicy(payload: Record<string, unknown>, cwd: string | undefined, event?: string): { disposition: CaptureDisposition; protocol?: CaptureProtocol; serverRoutedProfile?: string; payload: Record<string, unknown> } { if (captureOwnedExternally()) return { disposition: "drop", payload }; const serverRoute = captureServerRouted(cwd); if (serverRoute) return { disposition: "drop", ...(serverRoute.profile ? { serverRoutedProfile: serverRoute.profile } : {}), payload }; const markerPresent = !!findMarker(cwd); if (CAPTURE_MODE === "allowlist" && !markerPresent) return { disposition: "drop", payload }; const own = findMarker(cwd); let config = captureConfigAt(own, cwd); const tool = captureTool(payload); let disposition = captureDecide(tool, config); if (disposition !== "drop" && tool.family !== "unknown") for (const other of captureForeignConfigs(tool, config, cwd, own)) { const decided = captureDecide(tool, other); if (captureRank[decided] > captureRank[disposition]) { disposition = decided; config = other; } } const file = event === "post-tool-use" && disposition === "keep" ? captureFileField(tool, cwd) : undefined; if (config.state === "inactive") return { disposition, payload: file ? { ...payload, _ai_memory_file: file } : payload }; const extraction = config.state === "active" && tool.family === "search-list" ? "not-applicable" : tool.extraction === "not-applicable" ? "extracted" : tool.extraction; const protocol: CaptureProtocol = { version: CAPTURE_POLICY_V1, disposition, policy_state: config.state, tool_family: tool.family, path_count: tool.paths?.length ?? 0, extraction_state: extraction }; if (disposition === "metadata-only") { const session = payload.sessionID ?? payload.sessionId ?? payload.session_id; const routing = typeof payload.cwd === "string" ? payload.cwd : cwd; return { disposition, protocol, payload: { ...(typeof session === "string" ? { session_id: session } : {}), ...(typeof routing === "string" ? { cwd: routing } : {}), tool_family: tool.family, tool_name: tool.family, ...(tool.callID ? { tool_call_id: tool.callID } : {}), _ai_memory_capture: protocol } }; } if (disposition === "keep") return { disposition, protocol, payload: { ...payload, _ai_memory_capture: protocol, ...(file ? { _ai_memory_file: file } : {}) } }; return { disposition, protocol, payload }; }
 "##;
     let names = |names: &[&str]| {
@@ -941,7 +1030,7 @@ pub(crate) fn build_claude_code_payload(
     server_url: &str,
     auth_token: Option<&str>,
 ) -> serde_json::Value {
-    with_claude_session_end_timeout(build_hook_payload_for_platform(
+    with_claude_hook_timeouts(build_hook_payload_for_platform(
         &CLAUDE_CODE_EVENTS,
         emit_root,
         server_url,
@@ -1010,7 +1099,7 @@ fn build_claude_code_payload_with_data_dir_for_platform(
     absolute_paths: bool,
     platform: HookCommandPlatform,
 ) -> serde_json::Value {
-    with_claude_session_end_timeout(build_hook_payload_for_platform(
+    with_claude_hook_timeouts(build_hook_payload_for_platform(
         &CLAUDE_CODE_EVENTS,
         emit_root,
         server_url,
@@ -1023,15 +1112,32 @@ fn build_claude_code_payload_with_data_dir_for_platform(
     ))
 }
 
-fn with_claude_session_end_timeout(mut payload: Value) -> Value {
-    if let Some(handler) = payload
-        .pointer_mut("/hooks/SessionEnd/0/hooks/0")
-        .and_then(Value::as_object_mut)
-    {
-        handler.insert(
-            "timeout".into(),
-            Value::from(CLAUDE_SESSION_END_TIMEOUT_SECS),
-        );
+/// Stamp a bounded timeout on every installed Claude Code handler.
+///
+/// `SessionEnd` is not the only event that can outlive its budget: a hook
+/// killed during a `PostToolUse` still holds the harness's tool call, and
+/// the spool already makes a harness-side kill safe. The event list is the
+/// single source of truth here, so a new event cannot be added without
+/// inheriting a bound.
+fn with_claude_hook_timeouts(mut payload: Value) -> Value {
+    let Some(events) = payload.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return payload;
+    };
+    for (event, groups) in events.iter_mut() {
+        let timeout = claude_hook_timeout_secs(event);
+        let Some(groups) = groups.as_array_mut() else {
+            continue;
+        };
+        for group in groups {
+            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for handler in handlers {
+                if let Some(handler) = handler.as_object_mut() {
+                    handler.insert("timeout".into(), Value::from(timeout));
+                }
+            }
+        }
     }
     payload
 }
@@ -1058,6 +1164,29 @@ pub(crate) fn build_grok_payload(
             None,
             None,
         ),
+    )
+}
+
+/// `setup-agent` stages scripts on the host. The executable rendering this
+/// config may only exist inside the container.
+#[must_use]
+pub(crate) fn build_dsh_setup_payload(
+    emit_root: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+) -> serde_json::Value {
+    let platform = HookCommandPlatform::from_env_override().unwrap_or(if cfg!(windows) {
+        HookCommandPlatform::Windows
+    } else {
+        HookCommandPlatform::Posix
+    });
+    build_hook_payload_for_platform(
+        &DSH_EVENTS,
+        emit_root,
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(platform, "dsh", None, None),
     )
 }
 
@@ -1326,9 +1455,8 @@ pub(crate) const HERMES_HOOK_TIMEOUT_SECONDS: u64 = 20;
 /// `KEY=value script` prefix every shell-run harness gets would be parsed as
 /// extra argv entries. The native platform already emits the argv form
 /// (`<exe> [--data-dir …] hook --event … --agent hermes --server-url …`), and
-/// the YAML single-quote keeps any POSIX quoting inside it intact. ai-memory
-/// deliberately does not write the file: it is YAML the installer would have
-/// to splice, and Hermes gates user hooks behind its own acceptance prompt.
+/// the YAML single-quote keeps any POSIX quoting inside it intact. Both
+/// preview and apply leave approval to Hermes.
 #[must_use]
 pub(crate) fn build_hermes_hooks_yaml(
     server_url: &str,
@@ -1537,6 +1665,52 @@ pub(crate) fn build_muse_hooks_payload(
     payload
 }
 
+/// `{"hooks": <event map>}` for MiniMax Code: the `hooks/hooks.json` of the
+/// local `ai-memory` plugin under `$MINIMAX_DATA_DIR/plugins`, in Claude
+/// Code's nested shape with an empty matcher (every tool, every
+/// `SessionStart` source). A `.claude-plugin` package makes mcode run each
+/// `command` with the Claude Code-shaped event JSON on stdin and only a
+/// short allowlist of the environment (`PATH`, `HOME`, `LANG`, `TERM`,
+/// `SHELL`, `USER`, `TMPDIR`, ...), so every entry invokes the native
+/// `ai-memory hook` command with its server, data dir and agent baked in;
+/// there is no script bundle. Each handler carries
+/// [`MCODE_HOOK_TIMEOUT_SECS`].
+pub(crate) fn build_mcode_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+    absolute_paths: bool,
+) -> Value {
+    let mut payload = build_hook_payload_for_platform(
+        &MCODE_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "mcode",
+            data_dir,
+            project_strategy,
+        )
+        .with_absolute_paths(absolute_paths),
+    );
+    if let Some(events) = payload.get_mut("hooks").and_then(Value::as_object_mut) {
+        for groups in events.values_mut().filter_map(Value::as_array_mut) {
+            for handler in groups
+                .iter_mut()
+                .filter_map(|group| group.get_mut("hooks").and_then(Value::as_array_mut))
+                .flatten()
+                .filter_map(Value::as_object_mut)
+            {
+                handler.insert("timeout".into(), Value::from(MCODE_HOOK_TIMEOUT_SECS));
+            }
+        }
+    }
+    payload
+}
+
 /// `{"hooks": <event map>}` for Tencent CodeBuddy Code (#1299). The `hooks`
 /// key of `~/.codebuddy/settings.json` holds Claude Code's nested shape
 /// (`"Event": [{"matcher": "", "hooks": [{"type": "command", "command": …}]}]`).
@@ -1668,6 +1842,34 @@ pub(crate) fn build_qwen_code_hooks_payload(
             data_dir,
             project_strategy,
         ),
+    )
+}
+
+/// `{"hooks": <event map>}` for JetBrains Junie CLI's `$JUNIE_HOME/config.json`
+/// (default `~/.junie/config.json`). Junie uses Claude Code's nested shape
+/// without `matcher` (`UserPromptSubmit` and `Stop` do not support `matcher`,
+/// and omitting it matches every value on the other events). Every entry runs
+/// ai-memory's native `hook` command directly; there is no script bundle.
+pub(crate) fn build_junie_hooks_payload(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: Option<&Path>,
+    project_strategy: Option<&str>,
+    capture_assistant: bool,
+) -> Value {
+    build_hook_payload_for_platform(
+        &JUNIE_EVENTS,
+        Path::new(""),
+        server_url,
+        auth_token,
+        HookShape::NestedWithoutMatcher,
+        HookCommandContext::new(
+            HookCommandPlatform::native(),
+            "junie",
+            data_dir,
+            project_strategy,
+        )
+        .with_capture_assistant(capture_assistant),
     )
 }
 
@@ -1932,6 +2134,7 @@ pub(crate) fn build_antigravity_payload_with_data_dir(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    capture_assistant: bool,
     absolute_paths: bool,
 ) -> serde_json::Value {
     build_antigravity_payload_for_platform(
@@ -1942,6 +2145,7 @@ pub(crate) fn build_antigravity_payload_with_data_dir(
         "antigravity-cli",
         data_dir,
         project_strategy,
+        capture_assistant,
         absolute_paths,
     )
 }
@@ -1955,6 +2159,7 @@ fn build_antigravity_payload_for_platform(
     agent: &str,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    capture_assistant: bool,
     absolute_paths: bool,
 ) -> serde_json::Value {
     let mut group = serde_json::Map::new();
@@ -1989,6 +2194,7 @@ fn build_antigravity_payload_for_platform(
             server_url,
             auth_token,
             HookCommandContext::new(platform, agent, data_dir, project_strategy)
+                .with_capture_assistant(capture_assistant && *event == "Stop")
                 .with_absolute_paths(absolute_paths),
             HookShape::Flat,
         ));
@@ -1996,6 +2202,73 @@ fn build_antigravity_payload_for_platform(
     }
 
     json!({ "ai-memory": group })
+}
+
+/// Build the Antigravity CLI `statusLine.command` string that observes
+/// measured session token usage and optionally chains a pre-existing user
+/// `statusLine` command (base64-encoded so quoting and round-trip restore
+/// stay exact across shells).
+pub(crate) fn build_antigravity_statusline_command(
+    data_dir: &Path,
+    absolute_paths: bool,
+    chain_command: Option<&str>,
+) -> String {
+    // Resolve the binary the way the native lifecycle hooks in the same
+    // refresh do (`hook_command`), whether or not absolute paths were asked
+    // for. `upgrade` re-renders with `absolute_paths: false`, and a bare name
+    // breaks the status line for a binary that is not on PATH while the hooks
+    // beside it keep working (#2870). Script platforms (the Docker wrappers
+    // force one) keep the bare name: the host resolves the wrapper from PATH,
+    // and this process's own path would be the one inside the container.
+    let exe = antigravity_statusline_exe(
+        absolute_paths,
+        local_hook_policy_v1_supported(),
+        hook_embedded_exe_path,
+    );
+    // The status line uses cmd /c on Windows, like the lifecycle hooks.
+    // https://antigravity.google/docs/cli/statusline/#configuration
+    let quote = if cfg!(windows) {
+        NativeQuote::WindowsBare
+    } else {
+        NativeQuote::Posix
+    };
+    antigravity_statusline_command_with_exe(&exe, data_dir, chain_command, quote)
+}
+
+/// The binary [`build_antigravity_statusline_command`] names, with the
+/// platform check and the embedded path injected for tests.
+fn antigravity_statusline_exe(
+    absolute_paths: bool,
+    native_platform: bool,
+    embedded: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    if absolute_paths || native_platform {
+        embedded()
+    } else {
+        PathBuf::from(FALLBACK_HOOK_EXE)
+    }
+}
+
+fn antigravity_statusline_command_with_exe(
+    exe: &Path,
+    data_dir: &Path,
+    chain_command: Option<&str>,
+    quote: NativeQuote,
+) -> String {
+    use base64::Engine as _;
+    let exe = exe.to_string_lossy();
+    let exe = strip_windows_verbatim_prefix(&exe);
+    let mut cmd = format!(
+        "{}{} hook --event statusline --agent antigravity-cli",
+        quote.path(&exe),
+        native_data_dir_arg(Some(data_dir), quote),
+    );
+    if let Some(chain) = chain_command.map(str::trim).filter(|s| !s.is_empty()) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(chain);
+        cmd.push_str(" --chain-command-b64 ");
+        cmd.push_str(&quote.field(&encoded));
+    }
+    cmd
 }
 
 /// Build a hook payload for `profile`. The output is always
@@ -2595,31 +2868,68 @@ fn strip_deleted_suffix(exe: PathBuf) -> PathBuf {
 /// embedded through the app's `current` junction when it exists: `scoop
 /// update` installs the next version beside it and `scoop cleanup` deletes
 /// the old one, while `current` follows the active version.
+///
+/// Likewise, a binary inside a Homebrew keg (`<prefix>/Cellar/<formula>/<ver>/…`,
+/// such as `libexec/ai-memory` reached through Homebrew's `bin/ai-memory` exec
+/// wrapper) is embedded through `<prefix>/opt/<formula>/…` (or `<prefix>/…`)
+/// when that link resolves back to the running keg (#2591).
 fn embedded_exe_from(raw: Option<PathBuf>) -> PathBuf {
-    embedded_exe_with(raw, Path::is_file)
+    embedded_exe_with_canonicalize(raw, Path::is_file, |path| std::fs::canonicalize(path).ok())
 }
 
 /// [`embedded_exe_from`] with the existence probe injected, so the store-path
 /// fallback is testable on hosts without a `/nix/store`.
+#[cfg(test)]
 fn embedded_exe_with(raw: Option<PathBuf>, is_file: impl Fn(&Path) -> bool) -> PathBuf {
+    embedded_exe_with_canonicalize(raw, &is_file, |path| {
+        is_file(path).then(|| path.to_path_buf())
+    })
+}
+
+fn embedded_exe_with_canonicalize(
+    raw: Option<PathBuf>,
+    is_file: impl Fn(&Path) -> bool,
+    canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+) -> PathBuf {
     let Some(exe) = raw else {
         return PathBuf::from(FALLBACK_HOOK_EXE);
     };
     if is_nix_store_path(&exe) {
         return PathBuf::from(FALLBACK_HOOK_EXE);
     }
-    if let Some(current) = crate::install_layout::scoop_current_links(&exe)
+    let (candidate, had_deleted_suffix) = if is_file(&exe) {
+        (exe, false)
+    } else {
+        let stripped = strip_deleted_suffix(exe.clone());
+        let stripped_changed = stripped != exe;
+        (stripped, stripped_changed)
+    };
+    if let Some(current) = crate::install_layout::scoop_current_links(&candidate)
         .into_iter()
         .find(|link| is_file(link))
     {
         return current;
     }
-    if is_file(&exe) {
-        return exe;
+    let homebrew_candidates = crate::install_layout::homebrew_links(&candidate);
+    if !homebrew_candidates.is_empty() {
+        if is_file(&candidate) {
+            let resolved_candidate = canonicalize(&candidate);
+            if let Some(stable) = homebrew_candidates.into_iter().find(|link| {
+                is_file(link)
+                    && resolved_candidate
+                        .as_ref()
+                        .is_some_and(|expected| canonicalize(link).as_ref() == Some(expected))
+            }) {
+                return stable;
+            }
+        } else if had_deleted_suffix
+            && let Some(stable) = homebrew_candidates.into_iter().find(|link| is_file(link))
+        {
+            return stable;
+        }
     }
-    let stripped = strip_deleted_suffix(exe);
-    if is_file(&stripped) {
-        stripped
+    if is_file(&candidate) {
+        candidate
     } else {
         PathBuf::from(FALLBACK_HOOK_EXE)
     }
@@ -2919,7 +3229,7 @@ fn windows_native_hook_command_with_exe(
     let mut cmd = format!(
         "{}{}{} hook --event {event} --agent {agent} --server-url {}",
         powershell_call_operator(context.agent),
-        quote_field(&exe),
+        quote.path(&exe),
         native_data_dir_arg(context.data_dir, quote),
         quote_field(server_url),
         agent = context.agent,
@@ -3022,6 +3332,53 @@ impl NativeQuote {
             Self::PowerShell => powershell_quote(s),
         }
     }
+
+    /// [`Self::field`] for a filesystem path. The bare form cannot keep a
+    /// spaced path in one argv entry (#2353), so an existing one is written
+    /// by its 8.3 short name; without one it falls back to the caret escape.
+    fn path(self, s: &str) -> String {
+        match self {
+            Self::WindowsBare => {
+                self.field(&windows_short_path(s).unwrap_or_else(|| s.to_string()))
+            }
+            _ => self.field(s),
+        }
+    }
+}
+
+/// The 8.3 short form of an existing Windows `path` that contains a space,
+/// asked of `cmd` (`%~sI`) since the workspace forbids the `unsafe` a direct
+/// `GetShortPathNameW` call needs. `None` when there is no space, the path
+/// does not exist, 8.3 names are off on its volume, or the answer does not
+/// name the same file.
+#[cfg(windows)]
+fn windows_short_path(path: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // Reject cmd metacharacters/wildcards/newlines and skip spawning cmd.exe for missing paths.
+    if !path.contains(' ')
+        || path.contains(['%', '"', '\r', '\n', '\0', '*', '?'])
+        || !std::path::Path::new(path).exists()
+    {
+        return None;
+    }
+    let output = std::process::Command::new("cmd.exe")
+        .raw_arg(format!(r#"/d /s /c "for %I in ("{path}") do @echo %~sI""#))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    // Non-ASCII output would arrive in the console code page; leave it alone.
+    let short = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if !output.status.success() || !short.is_ascii() || short.contains(' ') {
+        return None;
+    }
+    let same = std::fs::canonicalize(&short).ok()? == std::fs::canonicalize(path).ok()?;
+    same.then_some(short)
+}
+
+#[cfg(not(windows))]
+fn windows_short_path(_path: &str) -> Option<String> {
+    None
 }
 
 /// Whether an agent's Windows hook executor needs the command rendered
@@ -3040,7 +3397,7 @@ fn native_data_dir_arg(data_dir: Option<&Path>, quote: NativeQuote) -> String {
     // Render safe verbatim Windows data-dir forms as plain paths (#116).
     let lossy = data_dir.to_string_lossy();
     let path = strip_windows_verbatim_prefix(&lossy);
-    format!(" --data-dir {}", quote.field(&path))
+    format!(" --data-dir {}", quote.path(&path))
 }
 
 /// Append ` --project-strategy <value>` to a native hook command when an
@@ -3100,7 +3457,7 @@ pub(crate) fn native_shell_quote(s: &str) -> String {
     }
 }
 
-fn powershell_quote(s: &str) -> String {
+pub(crate) fn powershell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -3127,7 +3484,7 @@ fn powershell_quote(s: &str) -> String {
 /// observed, because both the failure and the false fix are silent: a wrong
 /// answer either way produces a hook that installs cleanly and captures
 /// nothing.
-fn powershell_call_operator(agent: &str) -> &'static str {
+pub(crate) fn powershell_call_operator(agent: &str) -> &'static str {
     // Codex evaluates `~/.codex/hooks.json` command strings with PowerShell
     // on Windows (#515, reproduced against Codex CLI on a native install).
     // Grok Build CLI does the same for `~/.grok/hooks/*.json` (observed on
@@ -3567,10 +3924,80 @@ function hookSpoolDir(): string {
 const spoolSeqPrefix = Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0");
 let spoolSeq = 0;
 
+// Windows ignores the mode bits, so a directory made with mkdirSync takes the
+// access list of the folder above it. When anything grants read there (a
+// sandbox group with read-and-execute on %LOCALAPPDATA%, say), every account in
+// that grant can read the spool, and a spooled entry carries the bearer. Mirror
+// the native writer (`path_util::create_private_dir`, #2396): every directory
+// this creates gets an owner-only list that its contents inherit, and an
+// existing directory is left as it is. Each one is built under a temporary name
+// and renamed into place only after icacls succeeds, so the final name never
+// exists with the inherited list, even for a moment. Throws when a directory
+// cannot be made private; the caller then does not spool.
+let spoolOwnerSid: string | undefined;
+
+// System32 explicitly, so a Git for Windows or MSYS2 tool earlier on PATH
+// cannot stand in for it (the same lookup the native writer does).
+function windowsSystemTool(name: string): string {
+  const root = process.env.SystemRoot?.trim();
+  return root ? join(root, "System32", name) : name;
+}
+
+// The SID, not the account name: it does not depend on the display language
+// or on how the name resolves.
+function spoolOwner(): string {
+  if (spoolOwnerSid) return spoolOwnerSid;
+  const out = execFileSync(windowsSystemTool("whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 5000,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const sid = (out.trim().split(",").pop() ?? "").replace(/"/g, "").trim();
+  if (!/^S-1-\d+(-\d+)+$/.test(sid)) throw new Error("unexpected whoami output");
+  spoolOwnerSid = sid;
+  return sid;
+}
+
+function makePrivateSpoolDir(dir: string): void {
+  if (process.platform !== "win32") {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return;
+  }
+  const missing: string[] = [];
+  for (let p = dir; !existsSync(p); ) {
+    missing.unshift(p);
+    const parent = dirname(p);
+    if (parent === p) break;
+    p = parent;
+  }
+  for (const target of missing) {
+    const staging = `${target}.${spoolSeqPrefix}${Date.now().toString(16)}.tmp`;
+    mkdirSync(staging);
+    try {
+      execFileSync(
+        windowsSystemTool("icacls.exe"),
+        [staging, "/inheritance:r", "/grant:r", `*${spoolOwner()}:(OI)(CI)F`],
+        { windowsHide: true, timeout: 5000, stdio: "ignore" },
+      );
+      try {
+        renameSync(staging, target);
+      } catch (e) {
+        // Another writer created it first; it keeps its own list.
+        if (!existsSync(target)) throw e;
+        rmdirSync(staging);
+      }
+    } catch (e) {
+      try { rmdirSync(staging); } catch (_e) {}
+      throw e;
+    }
+  }
+}
+
 function spoolFailedHook(url: URL | string, payload: Record<string, unknown>): void {
   try {
     const dir = hookSpoolDir();
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    makePrivateSpoolDir(dir);
     const createdMs = Date.now();
     // Idempotency key minted ONCE at spool time and baked into the URL,
     // so this plugin's drain and the CLI's drain can both deliver the
@@ -3897,6 +4324,127 @@ try {
         );
     }
 
+    /// Windows ignores the mode bits the TS spool hands to `mkdirSync`, so a
+    /// spool directory a plugin creates must get an owner-only list of its own
+    /// instead of inheriting a read grant from above the data dir (#2396
+    /// follow-up). The grant is the built-in Users group's, the way a sandbox
+    /// group's read on `%LOCALAPPDATA%` reaches the data dir.
+    #[cfg(windows)]
+    #[test]
+    fn generated_ts_spool_keeps_a_new_spool_dir_from_a_grant_inherited_from_above() {
+        use crate::commands::path_util::acl_probe;
+        let Some(()) = node_strip_types_available() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let granted = temp.path().join("granted");
+        fs::create_dir(&granted).unwrap();
+        acl_probe::grant_users_read(&granted);
+        let control = granted.join("control.txt");
+        fs::write(&control, "x").unwrap();
+        assert!(
+            acl_probe::names_users(&acl_probe::allowed_sids(&control)),
+            "control: the fixture grant reaches an ordinary file"
+        );
+
+        let module = temp.path().join("spool-acl.mts");
+        const HARNESS: &str = r#"
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+const AGENT = "open-code";
+function resolveToken(): string | undefined { return "probe-bearer"; }
+// Node needs a real SystemRoot to start, so the failure case swaps it only
+// once the process is up, for the spool's own tool lookup.
+if (process.env.PROBE_SYSTEMROOT) process.env.SystemRoot = process.env.PROBE_SYSTEMROOT;
+spoolFailedHook("http://127.0.0.1:1/hook?event=stop", { e: "acl" });
+"#;
+        fs::write(
+            &module,
+            format!("{}{}\n{HARNESS}", ts_spool_runtime(), ts_timeout_signal()),
+        )
+        .unwrap();
+        let spool = |data_dir: &Path, system_root: Option<&Path>| {
+            let mut command = Command::new("node");
+            command
+                .arg("--experimental-strip-types")
+                .arg(&module)
+                .env("AI_MEMORY_DATA_DIR", data_dir);
+            if let Some(root) = system_root {
+                command.env("PROBE_SYSTEMROOT", root);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "spool runtime failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let entries = |dir: &Path| -> Vec<PathBuf> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .collect()
+        };
+        let leftovers = |dir: &Path| -> Vec<PathBuf> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+                .collect()
+        };
+        let me = acl_probe::current_sid();
+
+        // A data dir and spool dir the plugin creates itself.
+        let data = granted.join("data");
+        spool(&data, None);
+        let spool_dir = data.join("hook-spool");
+        let written = entries(&spool_dir);
+        assert_eq!(written.len(), 1, "one entry spooled");
+        assert!(
+            fs::read_to_string(&written[0])
+                .unwrap()
+                .contains("probe-bearer")
+        );
+        for path in [&data, &spool_dir, &written[0]] {
+            let sids = acl_probe::allowed_sids(path);
+            assert!(
+                !acl_probe::names_users(&sids),
+                "{path:?} kept the grant: {sids:?}"
+            );
+            assert!(sids.contains(&me), "{path:?} lost the owner: {sids:?}");
+        }
+        assert!(
+            leftovers(&granted).is_empty(),
+            "staging dir left in the root"
+        );
+        assert!(
+            leftovers(&data).is_empty(),
+            "staging dir left in the data dir"
+        );
+
+        // An existing spool dir keeps its list, like the native writer.
+        let existing = granted.join("existing");
+        fs::create_dir_all(existing.join("hook-spool")).unwrap();
+        spool(&existing, None);
+        assert!(acl_probe::names_users(&acl_probe::allowed_sids(
+            &existing.join("hook-spool")
+        )));
+        assert_eq!(entries(&existing.join("hook-spool")).len(), 1);
+
+        // When the directory cannot be made private, nothing is spooled and no
+        // directory is left behind for a later write to take as private.
+        let refused = granted.join("refused");
+        spool(&refused, Some(&temp.path().join("no-such-windows")));
+        assert!(!refused.exists(), "failed restriction left a data dir");
+        assert!(
+            leftovers(&granted).is_empty(),
+            "failed restriction left a staging dir"
+        );
+    }
+
     #[test]
     fn strip_deleted_suffix_removes_only_the_trailing_kernel_marker() {
         assert_eq!(
@@ -4009,6 +4557,114 @@ try {
             embedded_exe_with(Some(versioned.clone()), |path| path == versioned),
             versioned
         );
+    }
+
+    #[test]
+    fn hook_rendered_from_a_homebrew_cellar_keg_uses_the_opt_link() {
+        for prefix in [
+            "/opt/homebrew",
+            "/usr/local",
+            "/home/linuxbrew/.linuxbrew",
+            "/srv/custom-homebrew",
+        ] {
+            let active_keg =
+                PathBuf::from(format!("{prefix}/Cellar/ai-memory/3.6.7/libexec/ai-memory"));
+            let opt_link = PathBuf::from(format!("{prefix}/opt/ai-memory/libexec/ai-memory"));
+            let prefix_link = PathBuf::from(format!("{prefix}/libexec/ai-memory"));
+
+            // Active keg resolves through opt/<formula>/... without canonicalizing
+            // the returned symlink back into Cellar.
+            let resolved = embedded_exe_with_canonicalize(
+                Some(active_keg.clone()),
+                |p| p == active_keg || p == opt_link,
+                |p| {
+                    if p == active_keg || p == opt_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(resolved, opt_link, "prefix={prefix}");
+
+            // When opt/<formula> is absent, falls back to <prefix>/<rest> if linked.
+            let fallback_prefix = embedded_exe_with_canonicalize(
+                Some(active_keg.clone()),
+                |p| p == active_keg || p == prefix_link,
+                |p| {
+                    if p == active_keg || p == prefix_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(fallback_prefix, prefix_link, "prefix={prefix}");
+
+            // Unlinked secondary keg control: when opt/ai-memory points to 3.6.7,
+            // invoking Cellar/ai-memory/3.6.1/... directly must NOT redirect to 3.6.7.
+            let secondary_keg =
+                PathBuf::from(format!("{prefix}/Cellar/ai-memory/3.6.1/libexec/ai-memory"));
+            let secondary_resolved = embedded_exe_with_canonicalize(
+                Some(secondary_keg.clone()),
+                |p| p == secondary_keg || p == active_keg || p == opt_link,
+                |p| {
+                    if p == secondary_keg {
+                        Some(secondary_keg.clone())
+                    } else if p == active_keg || p == opt_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(secondary_resolved, secondary_keg, "prefix={prefix}");
+
+            // "(deleted)" upgrade fallback: old keg was unlinked while running,
+            // so the running process accepts the active opt/ai-memory link.
+            let deleted_old = PathBuf::from(format!("{} (deleted)", secondary_keg.display()));
+            let upgraded = embedded_exe_with_canonicalize(
+                Some(deleted_old),
+                |p| p == active_keg || p == opt_link,
+                |p| {
+                    if p == active_keg || p == opt_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(upgraded, opt_link, "prefix={prefix}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_exe_from_resolves_real_homebrew_opt_symlink_without_canonicalizing_to_cellar() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let prefix = fs::canonicalize(root.path()).unwrap().join("opt/homebrew");
+        let active_dir = prefix.join("Cellar/ai-memory/3.6.7/libexec");
+        let secondary_dir = prefix.join("Cellar/ai-memory/3.6.1/libexec");
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&secondary_dir).unwrap();
+        let active_exe = active_dir.join("ai-memory");
+        let secondary_exe = secondary_dir.join("ai-memory");
+        fs::write(&active_exe, b"3.6.7").unwrap();
+        fs::write(&secondary_exe, b"3.6.1").unwrap();
+        fs::create_dir_all(prefix.join("opt")).unwrap();
+        symlink("../Cellar/ai-memory/3.6.7", prefix.join("opt/ai-memory")).unwrap();
+
+        let expected_opt = prefix.join("opt/ai-memory/libexec/ai-memory");
+        assert_eq!(embedded_exe_from(Some(active_exe)), expected_opt);
+        assert_eq!(
+            embedded_exe_from(Some(secondary_exe.clone())),
+            secondary_exe
+        );
+
+        fs::remove_file(&secondary_exe).unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", secondary_exe.display()));
+        assert_eq!(embedded_exe_from(Some(deleted)), expected_opt);
     }
 
     #[test]
@@ -4475,8 +5131,10 @@ for (const [payload, cwd, event, expected, label] of [
   // A POSIX cwd spelled with a leading `//` is still POSIX for the index, as for the native client on that OS.
   [{{ tool: "read", args: {{ filePath: "a\\b.rs" }} }}, `/${{fileRepo}}`, post, filePath("a\\b.rs"), "file-posix-double-slash-cwd"],
 ] as [Record<string, unknown>, string | undefined, string | undefined, string | undefined, string][]) {{ const got = JSON.stringify(fileOf(payload, cwd, event)); check(got === expected, `${{label}}: ${{got}}`); }}
-// OMP keys the file its path names (`captureOmpTarget`): the full name when a file has it, else the part before the selector or archive member that does; Pi reads the name it is given.
+// OMP keys the file its path names (`captureOmpTarget`): the full name when a file has it, else the part before the selector or archive member that does; Pi strips a leading @ even when both spellings exist.
 mkdirSync(join(fileRepo, "omp"), {{ recursive: true }});
+mkdirSync(join(fileRepo, "@omp"), {{ recursive: true }});
+writeFileSync(join(fileRepo, "@omp", "app.ts"), "literal");
 for (const name of ["app.ts", "vault.zip", "odd:1-5"]) writeFileSync(join(fileRepo, "omp", name), "x");
 for (const [agent, path, expected, label] of [
   ["omp", "omp/app.ts:5-9", "omp/app.ts", "omp-file-selector"],
@@ -4485,6 +5143,8 @@ for (const [agent, path, expected, label] of [
   ["omp", "omp/gone.ts:1-5", "omp/gone.ts:1-5", "omp-file-missing"],
   ["pi", "omp/app.ts:5-9", "omp/app.ts:5-9", "pi-file-literal"],
   ["pi", "@omp/app.ts", "omp/app.ts", "pi-file-at-prefix"],
+  ["pi", "./@omp/app.ts", "@omp/app.ts", "pi-file-at-literal"],
+  ["pi", "@omp/gone.ts", "omp/gone.ts", "pi-file-at-missing"],
   ["omp", "@omp/app.ts", "@omp/app.ts", "omp-file-at-literal"],
 ] as [string, string, string, string][]) {{ AGENT = agent; const got = JSON.stringify(fileOf({{ tool: "read", args: {{ path }} }}, fileRepo, post)); check(got === filePath(expected), `${{label}}: ${{got}}`); }}
 AGENT = "";
@@ -4724,20 +5384,45 @@ if (inheritOnly) {
         for (event, _) in CLAUDE_CODE_EVENTS {
             assert!(hooks.contains_key(event), "missing event {event}");
         }
-        assert_eq!(
-            v.pointer("/hooks/SessionEnd/0/hooks/0/timeout"),
-            Some(&Value::from(CLAUDE_SESSION_END_TIMEOUT_SECS))
-        );
-        assert!(
-            v.pointer("/hooks/PostToolUse/0/hooks/0/timeout").is_none(),
-            "only the cancellation-prone SessionEnd budget is raised"
-        );
+        // Every installed event carries a bounded timeout. Without one, Claude
+        // Code applies its 600-second default and a starved host can hold a
+        // tool call for minutes (issue #2621).
+        let expected_timeouts = [
+            ("SessionStart", 30),
+            ("UserPromptSubmit", 30),
+            ("PreToolUse", 10),
+            ("PostToolUse", 10),
+            ("PostToolUseFailure", 10),
+            ("PreCompact", 30),
+            ("Stop", 10),
+            ("StopFailure", 10),
+            ("Interrupt", 10),
+            ("SessionEnd", 15),
+            ("SubagentStart", 10),
+            ("SubagentStop", 10),
+        ];
+        for (event, secs) in expected_timeouts {
+            assert_eq!(
+                v.pointer(&format!("/hooks/{event}/0/hooks/0/timeout")),
+                Some(&Value::from(secs)),
+                "{event} must carry a bounded timeout"
+            );
+        }
         // The failure event shares the post-tool-use handler.
         assert_eq!(
             v.pointer("/hooks/PostToolUseFailure/0/hooks/0/command"),
             v.pointer("/hooks/PostToolUse/0/hooks/0/command"),
             "the failure event must reuse the post-tool-use handler"
         );
+        // The turns that end abnormally fire in place of Stop and run exactly
+        // its handler.
+        for abnormal in ["StopFailure", "Interrupt"] {
+            assert_eq!(
+                v.pointer(&format!("/hooks/{abnormal}/0/hooks/0/command")),
+                v.pointer("/hooks/Stop/0/hooks/0/command"),
+                "{abnormal} must reuse the stop handler"
+            );
+        }
     }
 
     /// Grok's vocabulary is unverified, so its payload keeps nine events.
@@ -5483,6 +6168,7 @@ if (inheritOnly) {
             None,
             None,
             false,
+            false,
         );
         assert!(
             antigravity
@@ -5507,6 +6193,7 @@ if (inheritOnly) {
             "antigravity-cli",
             Some(Path::new(r"C:\Users\me\AppData\Local\ai-memory")),
             None,
+            false,
             false,
         );
         let cmd = ag
@@ -5540,6 +6227,7 @@ if (inheritOnly) {
             Some(Path::new(r"C:\Users\me\AppData\Local\ai-memory")),
             None,
             false,
+            false,
         );
         let other_cmd = other
             .pointer("/ai-memory/PreInvocation/0/command")
@@ -5552,6 +6240,83 @@ if (inheritOnly) {
         assert!(
             !other_cmd.contains("^ "),
             "quoted agents must not caret-escape spaces: {other_cmd}"
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_command_uses_the_native_shell() {
+        let windows = antigravity_statusline_command_with_exe(
+            Path::new(r"C:\Users\Example\bin\ai-memory.exe"),
+            Path::new(r"C:\Users\Example\AppData\Local\ai-memory"),
+            Some("echo ok"),
+            NativeQuote::WindowsBare,
+        );
+        assert_eq!(
+            windows,
+            concat!(
+                r"C:\Users\Example\bin\ai-memory.exe --data-dir C:\Users\Example\AppData\Local\ai-memory",
+                " hook --event statusline --agent antigravity-cli --chain-command-b64 ZWNobyBvaw==",
+            )
+        );
+
+        let posix = antigravity_statusline_command_with_exe(
+            Path::new("/tmp/ai memory/bin/ai-memory"),
+            Path::new("/tmp/memory data"),
+            None,
+            NativeQuote::Posix,
+        );
+        assert_eq!(
+            posix,
+            "'/tmp/ai memory/bin/ai-memory' --data-dir '/tmp/memory data' hook --event statusline --agent antigravity-cli"
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_keeps_the_hook_binary_without_absolute_paths() {
+        // `upgrade` refreshes the status line with `absolute_paths: false`;
+        // it must name the same binary as the native lifecycle hooks, not a
+        // bare name that only resolves through PATH (#2870).
+        if !local_hook_policy_v1_supported() {
+            return;
+        }
+        let exe = hook_embedded_exe_path();
+        assert_ne!(exe, PathBuf::from(FALLBACK_HOOK_EXE));
+        let data_dir = Path::new("ai-memory-data");
+        let quote = if cfg!(windows) {
+            NativeQuote::WindowsBare
+        } else {
+            NativeQuote::Posix
+        };
+        let expected = antigravity_statusline_command_with_exe(&exe, data_dir, None, quote);
+        assert_eq!(
+            build_antigravity_statusline_command(data_dir, false, None),
+            expected
+        );
+        assert_eq!(
+            build_antigravity_statusline_command(data_dir, true, None),
+            expected
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_exe_follows_the_hook_platform() {
+        let embedded = || PathBuf::from("/opt/ai-memory/bin/ai-memory");
+        // Native hooks embed the binary whether or not absolute paths were
+        // asked for: `upgrade` re-renders with them off (#2870).
+        assert_eq!(
+            antigravity_statusline_exe(false, true, embedded),
+            embedded()
+        );
+        assert_eq!(antigravity_statusline_exe(true, true, embedded), embedded());
+        // A script platform (the Docker wrappers) keeps the bare name the host
+        // resolves from PATH, unless absolute paths were asked for.
+        assert_eq!(
+            antigravity_statusline_exe(false, false, embedded),
+            PathBuf::from(FALLBACK_HOOK_EXE)
+        );
+        assert_eq!(
+            antigravity_statusline_exe(true, false, embedded),
+            embedded()
         );
     }
 
@@ -5646,6 +6411,46 @@ if (inheritOnly) {
         );
     }
 
+    /// #2353: cmd drops the carets and hands the child an unquoted command
+    /// line, so `First^ Last\…\ai-memory.exe` reaches it as two argv entries
+    /// and clap reads the second as a subcommand. An existing path is
+    /// rendered by its 8.3 short name instead, which has no space to split.
+    #[cfg(windows)]
+    #[test]
+    fn antigravity_renders_existing_spaced_paths_by_their_short_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let spaced = temp.path().join("First Last");
+        let data_dir = spaced.join("AppData Local");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let exe = spaced.join("ai-memory.exe");
+        std::fs::write(&exe, b"").unwrap();
+
+        let cmd = windows_native_hook_command_with_exe(
+            &exe,
+            Path::new("pre-tool-use.sh"),
+            "http://127.0.0.1:49374",
+            None,
+            HookCommandContext::new(
+                HookCommandPlatform::WindowsNative,
+                "antigravity-cli",
+                Some(&data_dir),
+                None,
+            ),
+        );
+        assert!(!cmd.contains('"'), "must not reopen #611: {cmd}");
+        assert!(!cmd.contains('^'), "no caret left to drop: {cmd}");
+        // Split the way the child's argv parser will, with nothing quoted.
+        let argv: Vec<&str> = cmd.split(' ').collect();
+        let same = |a: &str, b: &Path| {
+            std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+                && std::fs::canonicalize(b).is_ok()
+        };
+        assert!(same(argv[0], &exe), "argv[0] must be the exe: {cmd}");
+        assert_eq!(argv[1], "--data-dir", "{cmd}");
+        assert!(same(argv[2], &data_dir), "--data-dir value: {cmd}");
+        assert_eq!(argv[3], "hook", "{cmd}");
+    }
+
     #[test]
     fn antigravity_pre_tool_use_escapes_spaces_and_other_agents_keep_quotes() {
         let ag = build_antigravity_payload_for_platform(
@@ -5656,6 +6461,7 @@ if (inheritOnly) {
             "antigravity-cli",
             Some(Path::new(r"C:\Users\Felipe Leite\AppData\Local\ai-memory")),
             Some("repo root"),
+            false,
             false,
         );
         let cmd = ag
@@ -5684,6 +6490,7 @@ if (inheritOnly) {
                 agent,
                 Some(Path::new(r"C:\Users\Felipe Leite\AppData")),
                 None,
+                false,
                 false,
             );
             let other_cmd = other
@@ -5915,6 +6722,7 @@ if (inheritOnly) {
             None,
             Some("repo-root"),
             false,
+            false,
         );
 
         for pointer in [
@@ -6027,6 +6835,7 @@ $payload = [Console]::In.ReadToEnd()
             None,
             None,
             false,
+            false,
         );
 
         // Top-level key is the named group "ai-memory", not "hooks"
@@ -6128,6 +6937,7 @@ $payload = [Console]::In.ReadToEnd()
             "antigravity-cli",
             None,
             None,
+            false,
             false,
         );
         for (event, token) in [
@@ -6705,7 +7515,7 @@ $payload = [Console]::In.ReadToEnd()
 
     /// The 13 shell agents, each through the builder `install-hooks` calls.
     #[cfg(unix)]
-    fn portable_shell_builders() -> [(&'static str, PortableBuilder); 13] {
+    fn portable_shell_builders() -> [(&'static str, PortableBuilder); 14] {
         [
             row("claude-code", |data: &Path| {
                 payload_commands(&build_claude_code_payload_with_data_dir(
@@ -6755,6 +7565,7 @@ $payload = [Console]::In.ReadToEnd()
                     None,
                     Some(data),
                     None,
+                    false,
                     false,
                 ))
             }),
@@ -6827,6 +7638,15 @@ $payload = [Console]::In.ReadToEnd()
                     None,
                     Some(data),
                     None,
+                ))
+            }),
+            row("mcode", |data: &Path| {
+                payload_commands(&build_mcode_hooks_payload(
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
                 ))
             }),
         ]

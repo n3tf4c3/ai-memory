@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use ai_memory_core::lower_hex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -68,6 +69,10 @@ pub(crate) enum PatchError {
     InvalidNewHeading,
     #[error("heading already exists: {0}")]
     HeadingExists(String),
+    #[error(
+        "replace_section cannot target the level 1 title, whose section is the whole page: {0}"
+    )]
+    TitleSection(String),
     #[error("replace_section content must not repeat the section heading: {0}")]
     SectionContentRepeatsHeading(String),
     #[error("section precondition failed: {0}")]
@@ -207,6 +212,11 @@ pub(crate) fn apply(body: &str, edits: &[PagePatchEdit]) -> Result<String, Patch
                 content,
             } => {
                 let section = find_section(&by_anchor, anchor)?;
+                // The title's section runs to the end of the page, so
+                // replacing it would delete every section below it.
+                if section.level == 1 {
+                    return Err(PatchError::TitleSection(section.anchor.clone()));
+                }
                 if !targets.insert(section.normalized.clone()) {
                     return Err(PatchError::DuplicateTarget(section.anchor.clone()));
                 }
@@ -346,6 +356,23 @@ pub(crate) fn apply(body: &str, edits: &[PagePatchEdit]) -> Result<String, Patch
     for change in merged.into_iter().rev() {
         result.replace_range(change.range, &change.replacement);
     }
+    // Content can introduce headings too, including a collision between
+    // separate edits. Check the merged Markdown so fences and comments are
+    // interpreted in context. Leave pre-existing duplicates alone.
+    let mut scanner = HeadingScanner::default();
+    let mut counts = HashMap::<String, usize>::new();
+    for (_, anchor) in result.lines().filter_map(|line| scanner.scan_line(line)) {
+        if anchor.is_empty() {
+            continue;
+        }
+        let normalized = normalize_anchor(&anchor);
+        let allowed = by_anchor.get(normalized.as_str()).map_or(1, Vec::len);
+        let count = counts.entry(normalized).or_default();
+        *count += 1;
+        if *count > allowed {
+            return Err(PatchError::HeadingExists(anchor));
+        }
+    }
     Ok(result)
 }
 
@@ -389,18 +416,12 @@ fn find_section<'a>(
 fn parse_sections(body: &str) -> Vec<Section> {
     let mut headings = Vec::new();
     let mut offset = 0usize;
-    let mut fence: Option<(char, usize)> = None;
+    let mut scanner = HeadingScanner::default();
     for line_with_newline in body.split_inclusive('\n') {
         let line = line_with_newline
             .strip_suffix('\n')
             .unwrap_or(line_with_newline);
-        if let Some((marker, width)) = fence {
-            if closes_fence(line, marker, width) {
-                fence = None;
-            }
-        } else if let Some(marker) = fence_marker(line) {
-            fence = Some(marker);
-        } else if let Some((level, anchor)) = heading(line) {
+        if let Some((level, anchor)) = scanner.scan_line(line) {
             headings.push((offset, offset + line_with_newline.len(), level, anchor));
         }
         offset += line_with_newline.len();
@@ -408,6 +429,9 @@ fn parse_sections(body: &str) -> Vec<Section> {
     headings
         .iter()
         .enumerate()
+        // An empty ATX heading ends a preceding section of the same or
+        // deeper level, but has no anchor to expose or target on its own.
+        .filter(|(_, (_, _, _, anchor))| !anchor.is_empty())
         .map(|(index, (start, content_start, level, anchor))| {
             let end = headings[index + 1..]
                 .iter()
@@ -423,6 +447,46 @@ fn parse_sections(body: &str) -> Vec<Section> {
             }
         })
         .collect()
+}
+
+#[derive(Default)]
+enum HeadingScanner {
+    #[default]
+    Body,
+    Fence(char, usize),
+    Comment,
+}
+
+impl HeadingScanner {
+    fn scan_line(&mut self, line: &str) -> Option<(u8, String)> {
+        match *self {
+            Self::Fence(marker, width) => {
+                if closes_fence(line, marker, width) {
+                    *self = Self::Body;
+                }
+            }
+            Self::Comment => {
+                if line.contains("-->") {
+                    *self = Self::Body;
+                }
+            }
+            Self::Body => {
+                let trimmed = line.trim_start_matches(' ');
+                // Comment blocks can contain headings or fences that should
+                // not change the structure of the surrounding sections.
+                if line.len() - trimmed.len() <= 3 && trimmed.starts_with("<!--") {
+                    if !trimmed.contains("-->") {
+                        *self = Self::Comment;
+                    }
+                } else if let Some((marker, width)) = fence_marker(line) {
+                    *self = Self::Fence(marker, width);
+                } else {
+                    return heading(line);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn heading(line: &str) -> Option<(u8, String)> {
@@ -448,7 +512,7 @@ fn heading(line: &str) -> Option<(u8, String)> {
     if without_closing.is_empty() || without_closing.ends_with([' ', '\t']) {
         title = without_closing.trim_end().to_owned();
     }
-    (!title.is_empty()).then_some((hashes as u8, title))
+    Some((hashes as u8, title))
 }
 
 fn fence_marker(line: &str) -> Option<(char, usize)> {
@@ -461,6 +525,12 @@ fn fence_marker(line: &str) -> Option<(char, usize)> {
         return None;
     }
     let width = trimmed.chars().take_while(|c| *c == marker).count();
+    // A backtick fence's info string cannot contain a backtick, so
+    // ```` ```code``` text ```` is a paragraph with an inline span, not a
+    // fence that would hide every heading after it.
+    if marker == '`' && trimmed[width..].contains('`') {
+        return None;
+    }
     (width >= 3).then_some((marker, width))
 }
 
@@ -481,7 +551,7 @@ fn parse_single_heading(raw: &str) -> Result<(u8, String), PatchError> {
         return Err(PatchError::InvalidNewHeading);
     }
     let (level, title) = heading(raw).ok_or(PatchError::InvalidNewHeading)?;
-    if level == 1 {
+    if level == 1 || title.is_empty() {
         return Err(PatchError::InvalidNewHeading);
     }
     Ok((level, title))
@@ -490,6 +560,7 @@ fn parse_single_heading(raw: &str) -> Result<(u8, String), PatchError> {
 fn normalize_anchor(raw: &str) -> String {
     let title = heading(raw)
         .map(|(_, title)| title)
+        .filter(|title| !title.is_empty())
         .unwrap_or_else(|| raw.to_owned());
     title
         .split_whitespace()
@@ -583,28 +654,17 @@ fn section_content(original: &str, content: &str, heading_crlf: bool) -> String 
     format!("{leading}{body}{line_ending}{trailing_blanks}")
 }
 
-/// True when `content` carries a heading line that normalizes to the section's
-/// own anchor (outside a code fence), which a replace would duplicate.
+/// True when `content` contains a parsed heading with the section's own anchor.
 fn content_repeats_heading(content: &str, normalized_anchor: &str) -> bool {
-    let mut fence: Option<(char, usize)> = None;
-    for line in content.lines() {
-        if let Some((marker, width)) = fence {
-            if closes_fence(line, marker, width) {
-                fence = None;
-            }
-        } else if let Some(marker) = fence_marker(line) {
-            fence = Some(marker);
-        } else if let Some((_, anchor)) = heading(line)
-            && normalize_anchor(&anchor) == normalized_anchor
-        {
-            return true;
-        }
-    }
-    false
+    let mut scanner = HeadingScanner::default();
+    content
+        .lines()
+        .filter_map(|line| scanner.scan_line(line))
+        .any(|(_, anchor)| normalize_anchor(&anchor) == normalized_anchor)
 }
 
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
@@ -712,6 +772,43 @@ mod tests {
     }
 
     #[test]
+    fn a_backtick_run_with_a_backtick_after_it_does_not_open_a_fence() {
+        // CommonMark: a backtick fence's info string cannot contain a
+        // backtick, so this line is a paragraph with an inline code span.
+        // Read as a fence, it would hide `## Two` and stretch `## One` to
+        // the end of the page.
+        let body = "# T\n## One\n```npm ci``` installs deps.\n## Two\nother\n";
+        let anchors: Vec<_> = section_hashes(body)
+            .0
+            .into_iter()
+            .map(|section| section.anchor)
+            .collect();
+        assert_eq!(anchors, ["T", "One", "Two"]);
+
+        let patched = apply(
+            body,
+            &[PagePatchEdit::ReplaceSection {
+                anchor: "One".into(),
+                section_sha256: one_hash(body),
+                content: "new\n".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(patched, "# T\n## One\nnew\n## Two\nother\n");
+    }
+
+    #[test]
+    fn a_tilde_fence_may_carry_backticks_in_its_info_string() {
+        let body = "# T\n## One\n~~~ `md`\n## Hidden\n~~~\n## Two\n";
+        let anchors: Vec<_> = section_hashes(body)
+            .0
+            .into_iter()
+            .map(|section| section.anchor)
+            .collect();
+        assert_eq!(anchors, ["T", "One", "Two"]);
+    }
+
+    #[test]
     fn replaces_one_section_only_with_its_hash() {
         let body = "# T\n## One\nold\n### Child\nkept in section\n## Two\nother\n";
         let hash = section_hashes(body)
@@ -739,6 +836,37 @@ mod tests {
             .find(|section| section.anchor == "One")
             .unwrap()
             .sha256
+    }
+
+    #[test]
+    fn unnamed_headings_bound_a_patch_without_becoming_targets() {
+        for separator in ["##", "  ##  ###  ", "#", "##\r"] {
+            let tail = format!("{separator}\nkeep me\n## Next\nlater\n");
+            let body = format!("## One\nold\n{tail}");
+            let patched = apply(
+                &body,
+                &[PagePatchEdit::ReplaceSection {
+                    anchor: "One".into(),
+                    section_sha256: one_hash(&body),
+                    content: "new".into(),
+                }],
+            )
+            .unwrap();
+            assert_eq!(patched, format!("## One\nnew\n{tail}"));
+            assert_eq!(one_hash(&body), hash(b"## One\nold\n"));
+            assert_eq!(section_hashes(&body).0.len(), 2);
+            assert_eq!(
+                parse_single_heading(separator),
+                Err(PatchError::InvalidNewHeading)
+            );
+        }
+    }
+
+    #[test]
+    fn unnamed_subheadings_and_literal_hashes_stay_in_the_parent_section() {
+        let body = "## One\n###\nchild\n```md\n##\n```\n<!--\n##\n-->\n";
+        assert_eq!(one_hash(body), hash(body.as_bytes()));
+        assert_eq!(section_hashes(body).0.len(), 1);
     }
 
     #[test]
@@ -772,6 +900,27 @@ mod tests {
     }
 
     #[test]
+    fn replace_section_refuses_the_title_heading() {
+        let body = "# T\n\nintro\n\n## One\n\nold\n";
+        let title = section_hashes(body)
+            .0
+            .into_iter()
+            .find(|section| section.anchor == "T")
+            .unwrap();
+        assert_eq!(
+            apply(
+                body,
+                &[PagePatchEdit::ReplaceSection {
+                    anchor: "T".into(),
+                    section_sha256: title.sha256,
+                    content: "new intro".into(),
+                }]
+            ),
+            Err(PatchError::TitleSection("T".into()))
+        );
+    }
+
+    #[test]
     fn replace_section_content_repeating_its_heading_is_refused_but_subheadings_pass() {
         let body = "# T\n\n## One\n\nold\n\n## Two\n\nother\n";
         assert_eq!(
@@ -798,6 +947,58 @@ mod tests {
         assert_eq!(
             patched,
             "# T\n\n## One\n\n### Detail\n\nnew\n\n## Two\n\nother\n"
+        );
+    }
+
+    #[test]
+    fn replace_section_inline_backtick_run_does_not_mask_repeated_heading() {
+        let body = "# T\n\n## One\n\nold\n\n## Two\n\nother\n";
+        assert_eq!(
+            apply(
+                body,
+                &[PagePatchEdit::ReplaceSection {
+                    anchor: "One".into(),
+                    section_sha256: one_hash(body),
+                    content: "```code``` text\n## One\n".into(),
+                }]
+            ),
+            Err(PatchError::SectionContentRepeatsHeading("One".into()))
+        );
+    }
+
+    #[test]
+    fn standalone_html_comments_do_not_change_section_boundaries() {
+        let next_comment = "<!--\n## Status\nKeep this note with the next section.\n-->";
+        let body = format!(
+            "# Notes\n\n## Status\n\nOld status.\n\n<!--\n## Editor note\n```md\n-->\n\n\
+             ## Next\n\n{next_comment}\n\nKeep this section.\n\n<!-- End of notes -->\n\n## Later\n"
+        );
+        let (sections, _) = section_hashes(&body);
+        assert_eq!(
+            sections
+                .iter()
+                .map(|section| section.anchor.as_str())
+                .collect::<Vec<_>>(),
+            ["Notes", "Status", "Next", "Later"]
+        );
+
+        let content =
+            "Updated status.\n\n   <!--\n## Status\nKeep this comment in the replacement.\n-->";
+        let patched = apply(
+            &body,
+            &[PagePatchEdit::ReplaceSection {
+                anchor: "Status".into(),
+                section_sha256: sections[1].sha256.clone(),
+                content: content.into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            patched,
+            format!(
+                "# Notes\n\n## Status\n\n{content}\n\n## Next\n\n{next_comment}\n\n\
+                 Keep this section.\n\n<!-- End of notes -->\n\n## Later\n"
+            )
         );
     }
 
@@ -831,6 +1032,65 @@ mod tests {
             apply(body, &edits),
             Err(PatchError::DuplicateTarget(_))
         ));
+    }
+
+    #[test]
+    fn patch_rejects_new_duplicate_headings_across_edit_content() {
+        let body = "# Status\n## Log\nold\n";
+        let append = |text: &str| PagePatchEdit::Append {
+            target: AppendTarget::Section,
+            anchor: Some("Log".into()),
+            content: text.into(),
+        };
+        let add = |text: &str| PagePatchEdit::AddSection {
+            anchor: "## Next steps".into(),
+            content: text.into(),
+        };
+        for edits in [
+            vec![PagePatchEdit::Append {
+                target: AppendTarget::EndOfPage,
+                anchor: None,
+                content: "### Log".into(),
+            }],
+            vec![append("## LOG\nnew")],
+            vec![add("## Next   steps\nnew")],
+            vec![append("### NEXT steps"), add("new")],
+            vec![add("new"), append("### NEXT steps")],
+        ] {
+            assert!(
+                matches!(apply(body, &edits), Err(PatchError::HeadingExists(_))),
+                "{edits:?}"
+            );
+        }
+
+        // Parse the finished Markdown. The heading in the example is literal,
+        // and an unrelated duplicate already in the source can stay.
+        let original = "# Status\n## Log\n## Day\n## Day\n";
+        let result = apply(
+            original,
+            &[append("~~~\n## LOG\n~~~"), add("<!--\n## Log\n-->")],
+        )
+        .unwrap();
+        assert!(result.contains("~~~\n## LOG\n~~~"));
+        assert!(result.contains("## Next steps"));
+    }
+
+    #[test]
+    fn patch_can_reuse_a_replaced_subheading_but_not_a_sibling() {
+        let body = "## One\n### Child\nold\n## Two\nother\n";
+        let replace = |name: &str| PagePatchEdit::ReplaceSection {
+            anchor: "One".into(),
+            section_sha256: one_hash(body),
+            content: format!("### {name}\nnew"),
+        };
+        assert_eq!(
+            apply(body, &[replace("Child")]).unwrap(),
+            body.replace("old", "new")
+        );
+        assert_eq!(
+            apply(body, &[replace("Two")]),
+            Err(PatchError::HeadingExists("Two".into()))
+        );
     }
 
     #[test]

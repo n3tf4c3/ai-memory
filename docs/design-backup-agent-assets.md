@@ -19,32 +19,79 @@ Before these commands were added:
 
 ## 2. Target Matrix by Agent Harness
 
-| Harness | MCP Configuration | Skills (Global / Project) | Plugins / Extensions | Instructions / Rules |
+| Harness | Configuration | Skills (Global / Project) | Plugins / Extensions | Instructions / Rules |
 | :--- | :--- | :--- | :--- | :--- |
 | **Claude Code / Desktop** | `~/.claude.json`<br>`~/.claude/settings.json`<br>`claude_desktop_config.json` | `~/.claude/skills/`<br>`.claude/skills/` | `~/.claude/plugins/`<br>`Claude Extensions/` | `CLAUDE.md` |
-| **OpenAI Codex CLI** | `~/.codex/config.toml`<br>`~/.codex/mcp.json` | `~/.agents/skills/`<br>`.agents/skills/`<br>`~/.codex/skills/` | `~/.codex/plugins/` | `AGENTS.md` |
+| **OpenAI Codex CLI** | `~/.codex/config.toml`<br>`~/.codex/mcp.json`<br>`~/.codex/hooks.json` | `~/.agents/skills/`<br>`.agents/skills/`<br>`~/.codex/skills/` | `~/.codex/plugins/` | `AGENTS.md` |
 | **Antigravity CLI (`agy`) / Gemini** | `~/.gemini/settings.json`<br>`~/.gemini/config/mcp_config.json`<br>`antigravity-cli/mcp_config.json` | Antigravity: `~/.gemini/config/skills/`, `~/.gemini/antigravity-cli/skills/`, `.agents/skills/`<br>Gemini: `~/.gemini/skills/`, `.gemini/skills/` | `antigravity-cli/plugins/`<br>`~/.gemini/plugins/` | `GEMINI.md`<br>`AGENTS.md`<br>`rules/` |
 | **Qwen Code** | `~/.qwen/settings.json` | `~/.qwen/skills/`<br>`~/.agents/skills/` | — | `QWEN.md`<br>`AGENTS.md` |
 | **Qoder** | `~/.qoder/settings.json` | `~/.agents/skills/` | — | `AGENTS.md` |
+| **MiniMax Code (`mcode`)** | `$MINIMAX_DATA_DIR/mcp.json` (default `~/.minimax/mcp.json`) | `~/.agents/skills/`<br>`.agents/skills/` | `$MINIMAX_DATA_DIR/plugins/` (default `~/.minimax/plugins/`) | `CLAUDE.md`<br>`AGENTS.md` |
+| **Junie CLI** | `$JUNIE_HOME/config.json`<br>`$JUNIE_HOME/mcp/mcp.json` | `$JUNIE_HOME/skills/`<br>`.junie/skills/` | `.junie/rules/` | `$JUNIE_HOME/AGENTS.md`<br>`.junie/AGENTS.md` |
 | **Cursor IDE** | `~/.cursor/mcp.json`<br>`.cursor/mcp.json` | — | VS Code / Cursor extensions | `.cursorrules`<br>`.cursor/rules/` |
 | **OpenCode (v1 / v2)** | `opencode.json`<br>`opencode.jsonc`<br>`~/.config/opencode/opencode.json` | `~/.config/opencode/skills/` | `~/.config/opencode/plugins/` | `AGENTS.md` |
-| **Devin CLI** | `~/.devin/config.json` | `~/.devin/skills/` | — | Devin instructions |
+| **Devin CLI** | `~/.config/devin/config.json`<br>`~/.config/devin/mcp_config.json` | `~/.config/devin/skills/`<br>`.devin/skills/` | — | Devin instructions |
 | **Grok Build CLI** | `~/.grok/config.toml` | `~/.grok/skills/` | — | Grok instructions |
+| **Kimi Code** | `~/.kimi-code/mcp.json`<br>`~/.kimi-code/config.toml` | `~/.kimi-code/skills/` | — | — |
 | **Kiro CLI (AWS)** | `~/.kiro/settings/mcp.json` | `~/.kiro/agents/*.json` | — | — |
 | **OpenClaw** | `~/.openclaw/config.json` | — | `~/.openclaw/extensions/` | — |
 | **GitHub Copilot CLI** | — (MCP and hooks are not archived) | `$COPILOT_HOME/skills/` (default `~/.copilot/skills/`)<br>`.github/skills/` | — | — |
 | **VS Code Copilot** | `.vscode/mcp.json` | — | Extensions | Copilot instructions |
+
+`backup-agents --agents opencode --scope project` includes the project's
+`AGENTS.md`. Mixed backups store that file once. Codex takes precedence,
+followed by Qwen Code, Qoder, MiniMax Code and OpenCode.
+Use that agent when filtering a restore. To include `.vscode/mcp.json` in
+a filtered backup, select VS Code (for example, `--agents opencode,vscode`).
+
+Codex files listed under `~/.codex` use `CODEX_HOME` when set. Archives keep
+portable `.codex/` paths so the files restore into the receiving machine's
+Codex home. Shared skills under `~/.agents/skills` stay under the user home.
+`hooks.json` uses the same default redaction as other configuration files.
 
 Copilot CLI also reads `~/.agents/skills`, `.agents/skills` and
 `.claude/skills`; those roots are archived once, under Codex and Claude Code.
 `restore-agents` resolves `.copilot/` destinations against `COPILOT_HOME`
 when it is set, as it resolves `.claude/` against `CLAUDE_CONFIG_DIR`.
 
+When `CLAUDE_CONFIG_DIR` is set, Claude Code backups read
+`$CLAUDE_CONFIG_DIR/.claude.json` alongside `settings.json`, matching
+`install-mcp`. Archives keep the portable `.claude.json` entry. Restores
+of new and older archives use the receiving machine's `CLAUDE_CONFIG_DIR`
+or default to `~/.claude.json`.
+
 Claude Desktop config paths use the same platform-aware resolver as
-`install-mcp`, including packaged Windows installs. OpenCode uses
+`install-mcp`, including packaged Windows installs and
+`$XDG_CONFIG_HOME/Claude` on Linux. OpenCode uses
 `%USERPROFILE%\.config\opencode` on Windows too, as its
 [official troubleshooting guide](https://dev.opencode.ai/docs/troubleshooting/)
 documents.
+
+Kimi Code backups honor `KIMI_CODE_HOME` as described in the
+[Kimi Code CLI data layout](https://moonshotai.github.io/kimi-code/en/configuration/data-locations.html).
+On restore, entries recorded under `.kimi-code/` follow the destination machine's
+`KIMI_CODE_HOME` or default to `~/.kimi-code/`. Legacy `.kimi/` entries
+keep their recorded destination under the user's home.
+The active `config.toml` includes hook definitions and provider settings.
+The default redaction scrubs recognized credentials while preserving valid
+TOML. The separate Kimi Code `credentials/` directory stays outside the archive.
+
+Grok files listed under `~/.grok` use `GROK_HOME` when set, Kiro CLI
+files listed under `~/.kiro` use `KIRO_HOME`, and Qwen Code files listed
+under `~/.qwen` use `QWEN_HOME`, the same homes `install-mcp`,
+`install-skills` and `install-hooks` write to. Archives keep portable
+`.grok/`, `.kiro/` and `.qwen/` paths, so global entries restore into the
+receiving machine's Grok, Kiro or Qwen Code home. Project-scoped `.grok/`
+entries stay under the project.
+
+Devin files listed under `~/.config/devin` live in `%APPDATA%\devin` on
+Windows, as
+[Devin's configuration guide](https://docs.devin.ai/cli/reference/configuration/global-vs-local)
+documents and `install-mcp`, `install-hooks` and `install-skills` write them.
+Archives keep portable `.config/devin/` paths, so global entries restore into
+the receiving machine's Devin config root. Legacy `.devin/` entries keep their
+recorded destination under the user's home, and project `.devin/skills` stays
+under the project.
 
 ---
 
@@ -132,8 +179,12 @@ Stored in the root of the generated tarball:
      descendant below the approved home/project/config root.
 3. **Path Traversal Protection:**
    - Restoring rejects traversal and permits only allowlisted agent destinations. Claude Desktop uses the same platform-specific path resolver as `install-mcp`.
-   - Archive entries are regular UTF-8 paths only, and entry count, manifest,
-     per-file, and total expanded sizes are bounded before content is staged.
+   - Archive paths use UTF-8 and forward slashes. If a file or directory name
+     contains a literal backslash or is not valid UTF-8, `backup-agents` stops
+     and leaves any previous archive intact. Rename the reported item and retry.
+     File contents can still be binary.
+   - Restore accepts only regular files. It limits the entry count, manifest
+     size, individual file sizes, and total expanded size before staging content.
    - Restore checks the gzip checksum and size trailer before applying any
      assets. It accepts up to 1 MiB of padding after the tar end marker.
    - Every manifest entry must have exactly one body and a well-formed SHA-256;

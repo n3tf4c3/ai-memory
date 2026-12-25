@@ -74,6 +74,9 @@ reach another project's inbox (send a report, notify, leave a message for
 that project's agent). A wiki page written into the target project is NOT a
 message and is never surfaced as one.
 
+The installed retrieval skill documents the literal `path_prefix` filter for
+recent-page listings. The filter applies before the result limit.
+
 For ranking diagnosis, opt-in query explanations add bounded score provenance
 to project/scopes hits. Cross-project search uses a distinct FTS-only ranker
 and reports that active stream without per-hit RRF details. The installed
@@ -185,13 +188,15 @@ Core design:
 - **Retrieval** is FTS5 + lexical entity-match + link-neighbor RRF, with
   optional vector RRF when an embedding provider is configured, an
   observation-evidence stream over `observations_fts` that votes for session
-  pages (on by default, `[retrieval] observation_stream`), plus bounded
-  raw-observation fallback.
+  pages (on by default, `[retrieval] observation_stream`), default
+  `[retrieval] tool_result_weight = 0.85` provenance demotion, optional
+  post-fusion `reranker` (`local` `hs-rerank-1`, `llm`, or `decisions-choice`),
+  plus bounded raw-observation fallback.
 - **LLM is opt-in.** Zero-LLM mode still captures, searches (FTS5), and
   writes rule-based summaries. Providers (Anthropic, Anthropic OAuth,
-  OpenAI, OpenAI/Codex OAuth, GitHub Copilot, Gemini, Vertex AI, OpenCode,
-  OpenAI-compatible endpoints, Cursor Agent CLI) enable consolidation, lint,
-  and the auto-improvement loop.
+  OpenAI, OpenAI/Codex OAuth, GitHub Copilot, Gemini, Vertex AI, Amazon
+  Bedrock, OpenCode, OpenAI-compatible endpoints, Cursor Agent CLI) enable
+  consolidation, lint, and the auto-improvement loop.
 - **Per-project isolation by construction**: every row and page is keyed
   by `(workspace_id, project_id, path)`, resolved from the caller's cwd,
   a `.ai-memory.toml` marker file, or explicit scope arguments.
@@ -208,13 +213,13 @@ or prompt routing for learning review.
   workspace resolver 3. The authoritative workspace version is
   `workspace.package.version` in `Cargo.toml`.
 - **Async runtime:** `tokio` (full features).
-- **MCP/HTTP:** `rmcp` 3.9 (server SDK; MCP 2026-07-28 plus the legacy
+- **MCP/HTTP:** `rmcp` 3.13 (server SDK; MCP 2026-07-28 plus the legacy
   initialize handshake) + `axum` 0.8 for MCP HTTP, hooks,
   admin, `/api/v1`, and the built-in `/web` UI; `tower` / `tower-http`.
 - **Store:** `rusqlite` (bundled SQLite, backup API), `refinery`
   migrations, FTS5, `parking_lot`.
 - **Wiki:** atomic markdown writes (tmp + rename + fsync),
-  `notify-debouncer-full` watcher, `git2` with vendored libgit2
+  event-driven `notify` watcher, `git2` with vendored libgit2
   checkpoints.
 - **LLM:** typed providers in `ai-memory-llm` behind `LlmProvider` /
   `Embedder` traits; `reqwest` (rustls) for provider HTTP.
@@ -246,7 +251,7 @@ crates/
 ├── ai-memory-test-support/ shared test helpers (dev-dependency only, no test binary).
 └── ai-memory-cli/         `ai-memory` binary entry point + thin HTTP subcommands.
 evals/                     live A/B harness; workspace member, not shipped.
-companions/ai-memory-importer/  standalone OMC, external-conversation, agentmemory and claude-mem importer; NOT a root
+companions/ai-memory-importer/  standalone OMC, external-conversation, agentmemory, claude-mem, and local document importer; NOT a root
                            workspace member — build/test it with
                            `--manifest-path companions/ai-memory-importer/Cargo.toml`.
 companions/ai-memory-client/    capture-privacy helpers shared by relay + importer; own workspace.
@@ -259,6 +264,9 @@ companions/ai-memory-ts/        optional TypeScript client SDK (npm, Node 22+); 
                            member and never shipped with the server.
 companions/ai-memory-desktop/   Tauri v2 desktop installer (plain HTML, no npm) that installs the
                            binary and runs `setup --web` in a window; own workspace.
+companions/ai-memory-hermes/    first-party Hermes memory-provider plugin (Python, httpx) that talks
+                           to a remote server over `/api/v1` + `/hook`; NOT a workspace member —
+                           `ruff check . && pytest` under `companions/ai-memory-hermes/`.
 hooks/                     per-agent lifecycle hook bundles (shell/native).
 plugins/                   generated Claude Code + Codex marketplace plugins (catalogs in
                            `.claude-plugin/`, `.agents/plugins/`); edit the templates in
@@ -367,6 +375,22 @@ covers the same tests, slower, no tiers.
   (real server, schema drift test, examples). npm tooling and its lockfile
   stay inside that directory; nothing in the core workspace or the server
   distribution depends on Node.
+- Run the Hermes memory-provider plugin separately, from
+  `companions/ai-memory-hermes`: `ruff check .` and `pytest` (unit tests over a
+  stubbed `httpx` transport, no binary needed), plus
+  `AI_MEMORY_BIN=../../target/debug/ai-memory pytest -m integration` against a
+  real server. Its `scope.py` ports the native clients' project resolution, so a
+  change to marker walking, home routes, remote normalization or naming changes
+  it too; the shared fixtures and the integration tests fail until it does.
+  `.github/workflows/hermes.yml` runs `ruff check .` and the unit `pytest` suite
+  on a pull request that touches it or `crates/ai-memory-core/fixtures/`, and
+  the `test` job in `ci.yml` runs the integration tests, with the tool versions
+  pinned by the committed `uv.lock` (`uv run --locked --extra dev ...`; refresh
+  it with `uv lock --upgrade`). It is Python with one
+  dependency (`httpx`); nothing in the core workspace or the server
+  distribution depends on it. It has its own version and is published to PyPI
+  separately, by dispatching `.github/workflows/hermes-publish.yml` from `main`
+  (steps in the plugin's README; publishing needs the user's explicit approval).
 
 ### Platform notes
 
@@ -850,15 +874,14 @@ Additional boundary rules:
 - **Branch model.** `main` is the patch line: it takes fixes and docs only
   (`[Unreleased]` holds only `### Fixed`), and patch tags are cut from it.
   Additive work targets the standing `release/X.Y` branch for the next
-  minor or major (currently `release/3.5`; 3.4.0 shipped from `main`). Keep `main` an
+  minor or major (currently `release/3.9`). Keep `main` an
   ancestor of it by forward-merging
   `main` into it after every fix lands, never the reverse; when a patch
   release ships, rebuild the branch's `[Unreleased]` as only its own entries
   so released sections stay identical to `main`'s. A fix lands on `main`
   first. To ship the minor, merge `release/X.Y` into `main`, run the release
   gates on that SHA and tag from `main`; the old `release/X.Y` then goes
-  dormant. A PR's base branch follows its semver bucket: fixes → `main`,
-  features → `release/X.Y`.
+  dormant. Fixes to code that exists only on `release/X.Y` target that branch.
 - Keep `CLAUDE.md` as a pointer to this file.
 - **A new config key is documented in the same change, in two places.** Any key ai-memory accepts from `config.toml` (a `Config` field or a settings struct, whichever crate owns it) lands with (1) a commented entry in `crates/ai-memory-cli/templates/config.default.toml`, following the template's grammar (top-level keys above the first table, indented examples for credential or Option-typed keys, `[auth]` last; the two `the_shipped_default_config*` tests must pass), and (2) a row in `docs/config-properties.md`: key, default, env equivalent, one-line purpose. Env-only settings stay out of both; the `[auth]` keys `ai-memory init` appends itself stay out of the template and appear in `docs/config-properties.md` marked as init-managed. A config change that skips either file is incomplete.
 
@@ -901,6 +924,13 @@ Additional boundary rules:
   `ai-memory run` cross-harness continuity.
 - [`docs/agent-messaging.md`](docs/agent-messaging.md) — cross-project
   agent-to-agent inbox/queue and the on-start hot-context notice.
+- [`docs/cross-project-profile.md`](docs/cross-project-profile.md) —
+  cross-project operator profile delivered as defaults below repository rules.
+- [`docs/local-embeddings.md`](docs/local-embeddings.md) — in-process Candle
+  embedding models (`all-MiniLM-L6-v2`, `multilingual-e5-small`,
+  `bge-small-en-v1.5`), SHA-256 pins, and offline pre-seeding.
+- [`docs/okf.md`](docs/okf.md) — Open Knowledge Format (OKF v0.3) bundle
+  layout, field mapping, and export behavior.
 - [`docs/companion-crates.md`](docs/companion-crates.md) — boundary for
   optional companion projects (e.g. the importer).
 - [`docs/desktop/`](docs/desktop/) — research notes and phased plan for

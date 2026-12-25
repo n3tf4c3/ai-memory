@@ -7,17 +7,20 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
 use ai_memory_core::{
-    AgentKind, AuthLevel, Capability, FinishManagedRunRequest, FinishManagedRunResponse,
-    LinkManagedRunRequest, ListManagedWorkstreamsRequest, ManagedProjectCandidatesRequest,
+    AgentKind, AuthLevel, CancelManagedRunsByLeaseRequest, CancelManagedRunsByLeaseResponse,
+    Capability, FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
+    ListManagedWorkstreamsRequest, ManagedProjectCandidatesRequest,
     ManagedProjectCandidatesResponse, ManagedProjectScope, ManagedRunContextResponse, ManagedRunId,
     ManagedRunStatus, ManagedWorkstreamSummary, NativeSessionIdentity, NewWorkstreamEvent,
     PrepareManagedRunRequest, PrepareManagedRunResponse, RenameManagedWorkstreamRequest,
-    RenamedManagedWorkstream, Sanitizer, WorkstreamEventKind, WorkstreamId,
+    RenamedManagedWorkstream, Sanitizer, WorkstreamEventKind, WorkstreamId, lower_hex,
 };
 use ai_memory_store::{
-    FinishWorkstreamRun, PrepareWorkstreamRun, ReaderPool, RenameWorkstream, ScopeResolutionError,
-    StoreError, WorkstreamSelection, WorkstreamSelector, WriterHandle, authorize_scope_for,
-    create_explicit_scope_guarded, lookup_existing_scope_guarded, lookup_project_id_guarded,
+    FinishWorkstreamRun, LegacyWorkstreamFingerprints, PrepareWorkstreamRun, ReaderPool,
+    RenameWorkstream, ScopeCaller, ScopeResolutionError, StoreError, WorkstreamSelection,
+    WorkstreamSelector, WriterHandle, authorize_scope_for_caller,
+    create_explicit_scope_guarded_for_caller, lookup_existing_scope_guarded_for_caller,
+    lookup_project_id_guarded_for_caller,
 };
 use ai_memory_wiki::Wiki;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -77,6 +80,10 @@ pub(crate) async fn managed_run_owner_stamp(
 pub fn workstream_router(state: WorkstreamState) -> Router {
     Router::new()
         .route("/workstream/runs", post(prepare_run))
+        .route(
+            "/workstream/runs/cancel-by-lease",
+            post(cancel_runs_by_lease),
+        )
         .route("/workstream/runs/{run_id}", get(run_status))
         .route("/workstream/runs/{run_id}/heartbeat", post(heartbeat_run))
         .route("/workstream/runs/{run_id}/cancel", post(cancel_run))
@@ -149,16 +156,15 @@ fn authorize(
     })
 }
 
-/// The user whose grants apply to this request, if any do.
-///
-/// [`ai_memory_core::AuthorizedViewer`] is stamped only when an operator has
-/// switched per-repository authorization on, and never for root. `None`
-/// therefore means no per-repository check applies, which leaves every
-/// existing install behaving exactly as it did before the guard existed.
-fn actor_user(
+/// Derive the scope authorization caller from HTTP auth extensions.
+fn scope_caller(
+    level: Option<Extension<AuthLevel>>,
     actor: Option<Extension<ai_memory_core::AuthorizedViewer>>,
-) -> Option<ai_memory_core::UserId> {
-    actor.map(|Extension(viewer)| viewer.user())
+) -> ScopeCaller {
+    ScopeCaller::from_auth(
+        level.map(|Extension(level)| level),
+        actor.map(|Extension(viewer)| viewer),
+    )
 }
 
 /// Authorize the caller on the repository `run_id` belongs to — see
@@ -167,10 +173,10 @@ fn actor_user(
 async fn authorize_run(
     state: &WorkstreamState,
     run_id: ManagedRunId,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ScopeCaller,
     required: ai_memory_store::ProjectAccess,
 ) -> Result<(), Response> {
-    if viewer.is_none() {
+    if caller == ScopeCaller::Unrestricted {
         return Ok(());
     }
     let scope = state
@@ -178,7 +184,7 @@ async fn authorize_run(
         .managed_run_scope(run_id)
         .await
         .map_err(|failure| error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()))?;
-    crate::grants::authorize_resolved(&state.reader, scope, viewer, required)
+    crate::grants::authorize_resolved(&state.reader, scope, caller, required)
         .await
         .map_err(scope_refusal)
 }
@@ -251,7 +257,7 @@ fn scope_refusal(failure: ScopeResolutionError) -> Response {
 async fn resolve_run_scope(
     state: &WorkstreamState,
     request: &PrepareManagedRunRequest,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ScopeCaller,
 ) -> Result<(ai_memory_store::ResolvedScope, bool), ScopeResolutionError> {
     use ai_memory_core::repository_identity::{
         IdentitySource, IdentityStyle, accept_wire_identity, path_style_name,
@@ -259,11 +265,11 @@ async fn resolve_run_scope(
     let workspace = request.workspace.trim();
     let project = request.project.trim();
     if let Some(project_id) = request.project_id {
-        return lookup_project_id_guarded(
+        return lookup_project_id_guarded_for_caller(
             &state.reader,
             workspace,
             project_id,
-            viewer,
+            caller,
             ai_memory_store::ProjectAccess::Write,
         )
         .await
@@ -276,9 +282,14 @@ async fn resolve_run_scope(
         .filter(|identity| path_style_name(identity).as_deref() == Some(project))
         .filter(|_| !ai_memory_core::profile::is_reserved_scope_project(project));
     let Some(identity) = identity else {
-        let resolved =
-            create_explicit_scope_guarded(&state.reader, &state.writer, workspace, project, viewer)
-                .await?;
+        let resolved = create_explicit_scope_guarded_for_caller(
+            &state.reader,
+            &state.writer,
+            workspace,
+            project,
+            caller,
+        )
+        .await?;
         return Ok((resolved.scope, resolved.promoted_from.is_some()));
     };
     let workspace_id = state
@@ -299,19 +310,19 @@ async fn resolve_run_scope(
             project,
             None,
             candidate,
-            viewer,
+            caller.user_id(),
         )
         .await?;
     // The writer claims or renames only for a caller who may write; matching
     // or finding a project is not access to it.
-    let scope = authorize_scope_for(
+    let scope = authorize_scope_for_caller(
         &state.reader,
         Some(&state.writer),
         ai_memory_store::ResolvedScope {
             workspace_id,
             project_id,
         },
-        viewer,
+        caller,
         ai_memory_store::ProjectAccess::Write,
     )
     .await?;
@@ -343,15 +354,25 @@ async fn prepare_run(
             "project_id and repository_identity are mutually exclusive",
         );
     }
+    let trimmed_lease_owner = request.lease_owner.trim();
     if request.workspace.trim().is_empty()
         || request.cwd.trim().is_empty()
         || request.repo_fingerprint.trim().is_empty()
         || request.worktree_fingerprint.trim().is_empty()
-        || request.lease_owner.trim().is_empty()
+        || trimmed_lease_owner.is_empty()
     {
         return error(
             StatusCode::BAD_REQUEST,
             "managed run fields cannot be empty",
+        );
+    }
+    if trimmed_lease_owner
+        .to_ascii_lowercase()
+        .starts_with("hook-attach:")
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "lease_owner prefix hook-attach: is reserved for hook-attached sessions",
         );
     }
     if request.cwd.len() > MAX_CWD_BYTES {
@@ -377,6 +398,9 @@ async fn prepare_run(
             | AgentKind::Grok
             | AgentKind::AntigravityCli
             | AgentKind::CopilotCli
+            | AgentKind::GeminiCli
+            | AgentKind::QwenCode
+            | AgentKind::Junie
     ) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -420,6 +444,15 @@ async fn prepare_run(
             return error(StatusCode::BAD_REQUEST, format!("{label} is too long"));
         }
     }
+    let legacy_fingerprints = match parse_legacy_fingerprints(
+        request.legacy_repo_fingerprint.clone(),
+        request.legacy_worktree_fingerprint.clone(),
+        &request.repo_fingerprint,
+        &request.worktree_fingerprint,
+    ) {
+        Ok(legacy) => legacy,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
     let selection = match (&request.workstream, &request.new_workstream) {
         (Some(name), None) => WorkstreamSelection::Named(name.trim().to_string()),
         (None, Some(name)) => WorkstreamSelection::New(name.trim().to_string()),
@@ -434,7 +467,8 @@ async fn prepare_run(
     if let Err(failure) = selection.validate() {
         return store_error_response(failure);
     }
-    let (scope, promoted) = match resolve_run_scope(&state, &request, actor_user(viewer)).await {
+    let caller = scope_caller(level, viewer);
+    let (scope, promoted) = match resolve_run_scope(&state, &request, caller).await {
         Ok(resolved) => resolved,
         Err(failure @ ScopeResolutionError::ProjectNameAmbiguous { .. }) => {
             let (status, mut body) = api_failure(StatusCode::BAD_REQUEST, failure.to_string());
@@ -506,7 +540,7 @@ async fn prepare_run(
     };
     let prepared = state
         .writer
-        .prepare_workstream_run_owned_with_unlock(
+        .prepare_workstream_run_with_legacy(
             PrepareWorkstreamRun {
                 workspace_id: scope.workspace_id,
                 project_id: scope.project_id,
@@ -520,8 +554,10 @@ async fn prepare_run(
                 selection,
                 lease_owner: request.lease_owner,
             },
+            legacy_fingerprints,
             owner_user,
             force_unlock,
+            request.fresh,
         )
         .await;
     match prepared {
@@ -560,7 +596,7 @@ async fn run_status(
     if let Err(response) = authorize_run(
         &state,
         run_id,
-        actor_user(actor),
+        scope_caller(level, actor),
         ai_memory_store::ProjectAccess::Read,
     )
     .await
@@ -634,6 +670,139 @@ async fn cancel_run(
     }
 }
 
+async fn cancel_runs_by_lease(
+    State(state): State<WorkstreamState>,
+    level: Option<Extension<AuthLevel>>,
+    viewer: Option<Extension<ai_memory_core::AuthorizedViewer>>,
+    actor: Option<Extension<ai_memory_core::ActorContext>>,
+    user_id: Option<Extension<ai_memory_core::UserId>>,
+    Json(request): Json<CancelManagedRunsByLeaseRequest>,
+) -> Response {
+    if let Err(response) = authorize(level, Capability::NormalWrite) {
+        return response.into_response();
+    }
+    let workspace = request.workspace.trim();
+    let project = request.project.trim();
+    let trimmed_lease = request.lease_owner.trim();
+    if workspace.is_empty() || trimmed_lease.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "workspace and lease_owner cannot be empty",
+        );
+    }
+    for (label, value) in [
+        ("workspace", request.workspace.as_str()),
+        ("project", request.project.as_str()),
+        ("lease_owner", request.lease_owner.as_str()),
+    ] {
+        if value.len() > MAX_NAME_BYTES {
+            return error(StatusCode::BAD_REQUEST, format!("{label} is too long"));
+        }
+    }
+    if request.lease_owner.chars().any(char::is_control) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "lease_owner cannot contain control characters",
+        );
+    }
+    if trimmed_lease.eq_ignore_ascii_case("hook-attach")
+        || trimmed_lease
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hook-attach:"))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "lease_owner prefix hook-attach: is reserved for hook-attached sessions",
+        );
+    }
+    match (request.project_id.is_some(), project.is_empty()) {
+        (true, false) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "project and project_id are mutually exclusive",
+            );
+        }
+        (false, true) => {
+            return error(StatusCode::BAD_REQUEST, "project cannot be empty");
+        }
+        _ => {}
+    }
+    let caller = scope_caller(level, viewer);
+    let resolved_scope = if let Some(project_id) = request.project_id {
+        lookup_project_id_guarded_for_caller(
+            &state.reader,
+            workspace,
+            project_id,
+            caller,
+            ai_memory_store::ProjectAccess::Write,
+        )
+        .await
+    } else {
+        lookup_existing_scope_guarded_for_caller(
+            &state.reader,
+            workspace,
+            project,
+            caller,
+            ai_memory_store::ProjectAccess::Write,
+        )
+        .await
+    };
+    let scope = match resolved_scope {
+        Ok(scope) => scope,
+        Err(failure) if failure.is_forbidden() => {
+            return error(StatusCode::FORBIDDEN, failure.to_string());
+        }
+        Err(failure) if failure.is_not_found() => {
+            return error(StatusCode::NOT_FOUND, failure.to_string());
+        }
+        Err(failure) if failure.is_bad_request() => {
+            return error(StatusCode::BAD_REQUEST, failure.to_string());
+        }
+        Err(ScopeResolutionError::Store(message)) => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, message);
+        }
+        Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+    };
+    let actor_context = actor.map_or_else(
+        ai_memory_core::ActorContext::anonymous,
+        |Extension(actor)| actor,
+    );
+    let authority = ai_memory_store::ManagedRunAuthority::from_auth(
+        level.map_or(AuthLevel::Anonymous, |Extension(level)| level),
+        viewer.map(|Extension(viewer)| viewer),
+        user_id.map(|Extension(user_id)| user_id),
+        &actor_context,
+        state.trusted_proxy_identity,
+    );
+    let identity = actor_context.identity_key();
+    let owner_user = match managed_run_owner_stamp(
+        &state.reader,
+        identity.as_ref(),
+        state.trusted_proxy_identity,
+    )
+    .await
+    {
+        Ok(owner) => owner,
+        Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+    };
+    match state
+        .writer
+        .cancel_managed_runs_by_lease_owner(
+            Some(authority),
+            scope.workspace_id,
+            scope.project_id,
+            owner_user,
+            request.lease_owner,
+        )
+        .await
+    {
+        Ok(cancelled_runs) => {
+            Json(CancelManagedRunsByLeaseResponse { cancelled_runs }).into_response()
+        }
+        Err(failure) => store_error_response(failure),
+    }
+}
+
 async fn run_context(
     State(state): State<WorkstreamState>,
     level: Option<Extension<AuthLevel>>,
@@ -650,7 +819,7 @@ async fn run_context(
     if let Err(response) = authorize_run(
         &state,
         run_id,
-        actor_user(actor),
+        scope_caller(level, actor),
         ai_memory_store::ProjectAccess::Write,
     )
     .await
@@ -724,6 +893,8 @@ struct EventQuery {
     q: String,
     #[serde(default = "default_event_limit")]
     limit: usize,
+    #[serde(default)]
+    before_sequence: Option<i64>,
 }
 
 const fn default_event_limit() -> usize {
@@ -763,14 +934,15 @@ async fn project_candidates(
         Ok(rows) => rows,
         Err(failure) => return store_error_response(failure),
     };
+    let caller = scope_caller(level, actor);
     let truncated = rows.len() > 100;
     let mut candidates = Vec::new();
     for (project_id, project) in rows.into_iter().take(100) {
-        match lookup_project_id_guarded(
+        match lookup_project_id_guarded_for_caller(
             &state.reader,
             request.workspace.trim(),
             project_id,
-            actor_user(actor),
+            caller,
             ai_memory_store::ProjectAccess::Write,
         )
         .await
@@ -823,21 +995,31 @@ async fn list_recent_workstreams(
             return error(StatusCode::BAD_REQUEST, format!("{label} is too long"));
         }
     }
+    let legacy_fingerprints = match parse_legacy_fingerprints(
+        request.legacy_repo_fingerprint,
+        request.legacy_worktree_fingerprint,
+        &request.repo_fingerprint,
+        &request.worktree_fingerprint,
+    ) {
+        Ok(legacy) => legacy,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
+    let caller = scope_caller(level, actor);
     let resolved = if let Some(project_id) = request.project_id {
-        lookup_project_id_guarded(
+        lookup_project_id_guarded_for_caller(
             &state.reader,
             request.workspace.trim(),
             project_id,
-            actor_user(actor),
+            caller,
             ai_memory_store::ProjectAccess::Read,
         )
         .await
     } else {
-        lookup_existing_scope_guarded(
+        lookup_existing_scope_guarded_for_caller(
             &state.reader,
             request.workspace.trim(),
             request.project.trim(),
-            actor_user(actor),
+            caller,
             ai_memory_store::ProjectAccess::Read,
         )
         .await
@@ -863,20 +1045,40 @@ async fn list_recent_workstreams(
         }
         Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
     };
-    let summaries = match state
-        .reader
-        .recent_workstreams_page(
-            scope.workspace_id,
-            scope.project_id,
-            request.repo_fingerprint,
-            request.worktree_fingerprint,
-            request.limit.clamp(1, 100),
-            request.offset,
-        )
-        .await
-    {
-        Ok(summaries) => summaries,
-        Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+    let limit = request.limit.clamp(1, 100);
+    let summaries = if legacy_fingerprints.is_some() {
+        match state
+            .writer
+            .recent_workstreams_page_migrating(
+                scope.workspace_id,
+                scope.project_id,
+                request.repo_fingerprint,
+                request.worktree_fingerprint,
+                legacy_fingerprints,
+                limit,
+                request.offset,
+            )
+            .await
+        {
+            Ok(summaries) => summaries,
+            Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+        }
+    } else {
+        match state
+            .reader
+            .recent_workstreams_page(
+                scope.workspace_id,
+                scope.project_id,
+                request.repo_fingerprint,
+                request.worktree_fingerprint,
+                limit,
+                request.offset,
+            )
+            .await
+        {
+            Ok(summaries) => summaries,
+            Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+        }
     };
     let mut response = Vec::with_capacity(summaries.len());
     for summary in summaries {
@@ -933,6 +1135,15 @@ async fn rename_workstream(
             return error(StatusCode::BAD_REQUEST, format!("{label} is too long"));
         }
     }
+    let legacy_fingerprints = match parse_legacy_fingerprints(
+        request.legacy_repo_fingerprint,
+        request.legacy_worktree_fingerprint,
+        &request.repo_fingerprint,
+        &request.worktree_fingerprint,
+    ) {
+        Ok(legacy) => legacy,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
     let selector = match (request.from.as_deref(), request.workstream_id) {
         (Some(name), None) => {
             let name = name.trim();
@@ -958,11 +1169,11 @@ async fn rename_workstream(
             );
         }
     };
-    let scope = match lookup_existing_scope_guarded(
+    let scope = match lookup_existing_scope_guarded_for_caller(
         &state.reader,
         request.workspace.trim(),
         request.project.trim(),
-        actor_user(actor),
+        scope_caller(level, actor),
         ai_memory_store::ProjectAccess::Write,
     )
     .await
@@ -984,14 +1195,17 @@ async fn rename_workstream(
     };
     let renamed = match state
         .writer
-        .rename_workstream(RenameWorkstream {
-            workspace_id: scope.workspace_id,
-            project_id: scope.project_id,
-            repo_fingerprint: request.repo_fingerprint,
-            worktree_fingerprint: request.worktree_fingerprint,
-            selector,
-            new_name: request.to,
-        })
+        .rename_workstream_with_legacy(
+            RenameWorkstream {
+                workspace_id: scope.workspace_id,
+                project_id: scope.project_id,
+                repo_fingerprint: request.repo_fingerprint,
+                worktree_fingerprint: request.worktree_fingerprint,
+                selector,
+                new_name: request.to,
+            },
+            legacy_fingerprints,
+        )
         .await
     {
         Ok(renamed) => renamed,
@@ -1003,6 +1217,40 @@ async fn rename_workstream(
         to: renamed.to,
     })
     .into_response()
+}
+
+fn parse_legacy_fingerprints(
+    legacy_repo: Option<String>,
+    legacy_worktree: Option<String>,
+    canonical_repo: &str,
+    canonical_worktree: &str,
+) -> Result<Option<LegacyWorkstreamFingerprints>, String> {
+    match (legacy_repo, legacy_worktree) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(
+            "legacy_repo_fingerprint and legacy_worktree_fingerprint must be sent together".into(),
+        ),
+        (Some(repo), Some(worktree)) => {
+            for (label, value) in [
+                ("legacy_repo_fingerprint", repo.as_str()),
+                ("legacy_worktree_fingerprint", worktree.as_str()),
+            ] {
+                if value.trim().is_empty() {
+                    return Err(format!("{label} cannot be empty"));
+                }
+                if value.len() > MAX_NAME_BYTES {
+                    return Err(format!("{label} is too long"));
+                }
+            }
+            if repo == canonical_repo && worktree == canonical_worktree {
+                return Ok(None);
+            }
+            Ok(Some(LegacyWorkstreamFingerprints {
+                repo_fingerprint: repo,
+                worktree_fingerprint: worktree,
+            }))
+        }
+    }
 }
 
 async fn search_events(
@@ -1020,7 +1268,8 @@ async fn search_events(
         Err(_) => return error(StatusCode::BAD_REQUEST, "invalid workstream id"),
     };
     // The id reaches a repository's event history without naming it.
-    if let Some(viewer) = actor_user(actor) {
+    let caller = scope_caller(level, actor);
+    if caller != ScopeCaller::Unrestricted {
         let scope = match state.reader.workstream_scope(workstream_id).await {
             Ok(scope) => scope,
             Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
@@ -1028,7 +1277,7 @@ async fn search_events(
         if let Err(failure) = crate::grants::authorize_resolved(
             &state.reader,
             scope,
-            Some(viewer),
+            caller,
             ai_memory_store::ProjectAccess::Read,
         )
         .await
@@ -1036,16 +1285,28 @@ async fn search_events(
             return scope_refusal(failure);
         }
     }
-    match state
-        .reader
-        .search_workstream_events(
-            workstream_id,
-            query.q,
-            query.limit.clamp(1, 100),
-            state.sanitizer.clone(),
-        )
-        .await
-    {
+    if query.before_sequence.is_some() && !query.q.trim().is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "before_sequence cannot be combined with a text query",
+        );
+    }
+    let limit = query.limit.clamp(1, 100);
+    let read = match query.before_sequence {
+        Some(cursor) => {
+            state
+                .reader
+                .workstream_events_before(workstream_id, cursor, limit, state.sanitizer.clone())
+                .await
+        }
+        None => {
+            state
+                .reader
+                .search_workstream_events(workstream_id, query.q, limit, state.sanitizer.clone())
+                .await
+        }
+    };
+    match read {
         Ok(mut events) => {
             for event in &mut events {
                 event.native_session_id =
@@ -1490,7 +1751,7 @@ fn write_segment(
         bytes.push(b'\n');
     }
     let digest = Sha256::digest(&bytes);
-    let digest_hex = format!("{digest:x}");
+    let digest_hex = lower_hex(digest);
     let relative = PathBuf::from("workstreams")
         .join(workstream_id.to_string())
         .join("segments")
@@ -1679,6 +1940,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -1819,12 +2081,15 @@ mod tests {
             cwd: "/repo".into(),
             repo_fingerprint: "repo".into(),
             worktree_fingerprint: "worktree".into(),
+            legacy_repo_fingerprint: None,
+            legacy_worktree_fingerprint: None,
             agent: AgentKind::Codex,
             automatic_harness: false,
             available_agents: Vec::new(),
             workstream: None,
             new_workstream: None,
             force_unlock: false,
+            fresh: false,
             lease_owner: "launcher".into(),
             repository_identity: None,
         };
@@ -1928,12 +2193,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::Codex,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: Some("existing".into()),
                 new_workstream: Some("new".into()),
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "launcher".into(),
                 repository_identity: None,
             }),
@@ -1999,12 +2267,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::Codex,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "launcher".into(),
                 repository_identity: None,
             }),
@@ -2096,12 +2367,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::Codex,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "launcher".into(),
                 repository_identity: None,
             }),
@@ -2181,12 +2455,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::Codex,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: Some("missing".into()),
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "launcher".into(),
                 repository_identity: None,
             }),
@@ -2769,6 +3046,8 @@ mod tests {
                 project: "managed".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 from: from.map(str::to_owned),
                 workstream_id: None,
                 to: to.into(),
@@ -2895,6 +3174,8 @@ mod tests {
                 project: "managed".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 limit: 20,
                 offset: 0,
             }),
@@ -2923,6 +3204,8 @@ mod tests {
                 project: "managed".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "other-worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 limit: 20,
                 offset: 0,
             }),
@@ -2946,6 +3229,8 @@ mod tests {
                 project: "managed".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 limit: 20,
                 offset: 0,
             }),
@@ -3036,6 +3321,8 @@ mod tests {
                     project: "managed".into(),
                     repo_fingerprint: "repo".into(),
                     worktree_fingerprint: "worktree".into(),
+                    legacy_repo_fingerprint: None,
+                    legacy_worktree_fingerprint: None,
                     limit: 100,
                     offset,
                 }),
@@ -3111,12 +3398,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::Codex,
                 automatic_harness: true,
                 available_agents: vec![AgentKind::Codex, AgentKind::ClaudeCode],
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "automatic".into(),
                 repository_identity: None,
             }),
@@ -3151,12 +3441,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::KimiCode,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "explicit".into(),
                 repository_identity: None,
             }),
@@ -3203,12 +3496,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::KimiCode,
                 automatic_harness: true,
                 available_agents: vec![AgentKind::KimiCode, AgentKind::ClaudeCode],
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "automatic".into(),
                 repository_identity: None,
             }),
@@ -3252,12 +3548,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::Codex,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "alice-launcher".into(),
                 repository_identity: None,
             }),
@@ -3281,6 +3580,7 @@ mod tests {
                     workspace_id,
                     project_id,
                     cwd: "/repo".into(),
+                    resolved_cwd: None,
                     agent: AgentKind::Codex,
                     native_session_id: "native-bob".into(),
                     owner_user: Some(
@@ -3299,6 +3599,7 @@ mod tests {
                     workspace_id,
                     project_id,
                     cwd: "/repo".into(),
+                    resolved_cwd: None,
                     agent: AgentKind::Codex,
                     native_session_id: "native-alice".into(),
                     owner_user: Some(
@@ -3356,12 +3657,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::Grok,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "alice:1".into(),
                 repository_identity: None,
             }),
@@ -3495,12 +3799,15 @@ mod tests {
             cwd: "/repo".into(),
             repo_fingerprint: "repo".into(),
             worktree_fingerprint: "worktree".into(),
+            legacy_repo_fingerprint: None,
+            legacy_worktree_fingerprint: None,
             agent: AgentKind::Codex,
             automatic_harness: false,
             available_agents: Vec::new(),
             workstream: None,
             new_workstream: None,
             force_unlock,
+            fresh: false,
             lease_owner: lease_owner.into(),
             repository_identity: None,
         };
@@ -3581,12 +3888,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::KiroCli,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "explicit".into(),
                 repository_identity: None,
             }),
@@ -3632,12 +3942,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::KiroCli,
                 automatic_harness: true,
                 available_agents: vec![AgentKind::KiroCli],
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "automatic".into(),
                 repository_identity: None,
             }),
@@ -3664,12 +3977,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::CommandCode,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "explicit".into(),
                 repository_identity: None,
             }),
@@ -3715,12 +4031,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::CommandCode,
                 automatic_harness: true,
                 available_agents: vec![AgentKind::CommandCode, AgentKind::ClaudeCode],
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "automatic".into(),
                 repository_identity: None,
             }),
@@ -3747,12 +4066,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::Grok,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "explicit".into(),
                 repository_identity: None,
             }),
@@ -3798,12 +4120,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::Grok,
                 automatic_harness: true,
                 available_agents: vec![AgentKind::Grok],
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "automatic".into(),
                 repository_identity: None,
             }),
@@ -3833,6 +4158,29 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn gemini_cli_is_accepted_explicitly_but_not_in_the_automatic_pool() {
+        assert_explicit_only_managed_harness(
+            AgentKind::GeminiCli,
+            "4c1ea47e-b134-4efe-a3d1-217a5d5c4e5d",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn qwen_code_is_accepted_explicitly_but_not_in_the_automatic_pool() {
+        assert_explicit_only_managed_harness(
+            AgentKind::QwenCode,
+            "129fb520-b2ec-4e15-abf0-5f066da4c94b",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn junie_is_accepted_explicitly_but_not_in_the_automatic_pool() {
+        assert_explicit_only_managed_harness(AgentKind::Junie, "session-261214-103654-1dby").await;
+    }
+
     async fn assert_explicit_only_managed_harness(agent: AgentKind, native_session_id: &str) {
         let temp = TempDir::new().unwrap();
         let store = Store::open(temp.path()).unwrap();
@@ -3850,12 +4198,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "explicit".into(),
                 repository_identity: None,
             }),
@@ -3901,12 +4252,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent,
                 automatic_harness: true,
                 available_agents: vec![agent],
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "automatic".into(),
                 repository_identity: None,
             }),
@@ -4187,12 +4541,15 @@ mod tests {
                 cwd: "/repo".into(),
                 repo_fingerprint: "repo".into(),
                 worktree_fingerprint: "worktree".into(),
+                legacy_repo_fingerprint: None,
+                legacy_worktree_fingerprint: None,
                 agent: AgentKind::ClaudeCode,
                 automatic_harness: false,
                 available_agents: Vec::new(),
                 workstream: None,
                 new_workstream: None,
                 force_unlock: false,
+                fresh: false,
                 lease_owner: "alice".into(),
                 repository_identity: None,
             }),
@@ -5066,12 +5423,15 @@ mod tests {
             cwd: "/repo/new-space-game".into(),
             repo_fingerprint: "repo".into(),
             worktree_fingerprint: "worktree".into(),
+            legacy_repo_fingerprint: None,
+            legacy_worktree_fingerprint: None,
             agent: AgentKind::Codex,
             automatic_harness: false,
             available_agents: Vec::new(),
             workstream: None,
             new_workstream: None,
             force_unlock: false,
+            fresh: false,
             lease_owner: "launcher".into(),
             repository_identity: identity.map(str::to_owned),
         }
@@ -5197,6 +5557,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5603,6 +5964,679 @@ mod tests {
             resp.status(),
             StatusCode::FORBIDDEN,
             "Forbidden must stay 403, not 404 or 400 (regression guard)",
+        );
+    }
+
+    /// GHSA-v4vw-rf7v-cxgf: a non-root trusted-proxy caller (`AuthLevel::User`
+    /// with no `AuthorizedViewer`) must be refused `prepare_run` targeting
+    /// `default/_global` or `<ws>/_profile` with 403, while ordinary open
+    /// projects and `AuthLevel::Root` succeed.
+    #[tokio::test]
+    async fn non_root_proxy_user_cannot_prepare_run_in_reserved_shared_scope() {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let mut state = test_state(&store, temp.path());
+        state.trusted_proxy_identity = true;
+
+        let default_ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let _global = ai_memory_store::create_global_scope(&store.writer)
+            .await
+            .unwrap();
+        let _ws_profile = store
+            .writer
+            .get_or_create_project(
+                default_ws,
+                ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+                None,
+            )
+            .await
+            .unwrap();
+        let _ordinary = store
+            .writer
+            .get_or_create_project(default_ws, "ordinary-app", None)
+            .await
+            .unwrap();
+
+        let make_req = |project: &str| PrepareManagedRunRequest {
+            workspace: "default".into(),
+            project: project.into(),
+            project_id: None,
+            repository_identity: None,
+            repo_fingerprint: format!("repo-{project}"),
+            worktree_fingerprint: format!("wt-{project}"),
+            legacy_repo_fingerprint: None,
+            legacy_worktree_fingerprint: None,
+            cwd: format!("/tmp/{project}"),
+            agent: AgentKind::ClaudeCode,
+            automatic_harness: false,
+            available_agents: Vec::new(),
+            workstream: None,
+            new_workstream: None,
+            lease_owner: "test-launcher".into(),
+            force_unlock: false,
+            fresh: false,
+        };
+
+        let proxy_actor = Some(Extension(ai_memory_core::ActorContext {
+            issuer: Some("https://idp.example".into()),
+            sub: Some("sub-bob".into()),
+            ..ai_memory_core::ActorContext::default()
+        }));
+
+        for reserved in [
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+        ] {
+            let resp = prepare_run(
+                State(state.clone()),
+                Some(Extension(AuthLevel::User)),
+                proxy_actor.clone(),
+                None,
+                Json(make_req(reserved)),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "non-root proxy user must get 403 on prepare_run for default/{reserved}"
+            );
+        }
+
+        // Control 1: ordinary open project succeeds for non-root proxy user.
+        let ordinary_resp = prepare_run(
+            State(state.clone()),
+            Some(Extension(AuthLevel::User)),
+            proxy_actor,
+            None,
+            Json(make_req("ordinary-app")),
+        )
+        .await;
+        assert_eq!(
+            ordinary_resp.status(),
+            StatusCode::OK,
+            "control: ordinary open project must succeed for non-root proxy user"
+        );
+
+        // Control 2: AuthLevel::Root succeeds on both reserved shared scopes.
+        for reserved in [
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+        ] {
+            let root_resp = prepare_run(
+                State(state.clone()),
+                Some(Extension(AuthLevel::Root)),
+                None,
+                None,
+                Json(make_req(reserved)),
+            )
+            .await;
+            assert_eq!(
+                root_resp.status(),
+                StatusCode::OK,
+                "control: AuthLevel::Root must succeed on prepare_run for default/{reserved}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_events_before_sequence_pages_validates_and_enforces_scope() {
+        use ai_memory_core::{AuthorizedViewer, NewUser, UserRole, WorkstreamEvent};
+
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let state = test_state(&store, temp.path());
+        store
+            .writer
+            .set_new_project_mode(ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let (ws, project) = seed_scope(&store).await;
+        let run = store
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: false,
+                workspace_id: ws,
+                project_id: project,
+                repo_fingerprint: "repo-before-seq".into(),
+                worktree_fingerprint: "wt-before-seq".into(),
+                cwd: "/repo".into(),
+                agent: AgentKind::Codex,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "launcher".into(),
+            })
+            .await
+            .unwrap();
+        let seeded: Vec<NewWorkstreamEvent> = (1..=5)
+            .map(|idx| NewWorkstreamEvent {
+                event_id: format!("before-seq-{idx}"),
+                agent: AgentKind::Codex,
+                native_session_id: "native-before-seq".into(),
+                source_record_id: Some(format!("rec-{idx}")),
+                kind: WorkstreamEventKind::Message,
+                role: Some("assistant".into()),
+                content: format!("event payload {idx} needle"),
+                occurred_at: None,
+                metadata: serde_json::Value::Null,
+            })
+            .collect();
+        let finish_resp = finish_run(
+            State(state.clone()),
+            None,
+            None,
+            None,
+            None,
+            AxumPath(run.run_id.to_string()),
+            Json(FinishManagedRunRequest {
+                native_session_id: Some("native-before-seq".into()),
+                source_cursor: None,
+                events: seeded,
+                complete: true,
+                checkpoint: Default::default(),
+                exit_code: Some(0),
+                losses: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(finish_resp.status(), StatusCode::OK);
+
+        // (a) Happy path: page backwards by sequence without `q` (newest first).
+        let page1 = search_events(
+            State(state.clone()),
+            None,
+            None,
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: String::new(),
+                limit: 2,
+                before_sequence: Some(5),
+            }),
+        )
+        .await;
+        assert_eq!(page1.status(), StatusCode::OK);
+        let body = to_bytes(page1.into_body(), 64 * 1024).await.unwrap();
+        let events: Vec<WorkstreamEvent> = serde_json::from_slice(&body).unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![4, 3]);
+
+        let page2 = search_events(
+            State(state.clone()),
+            None,
+            None,
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: String::new(),
+                limit: 2,
+                before_sequence: Some(3),
+            }),
+        )
+        .await;
+        assert_eq!(page2.status(), StatusCode::OK);
+        let body = to_bytes(page2.into_body(), 64 * 1024).await.unwrap();
+        let events: Vec<WorkstreamEvent> = serde_json::from_slice(&body).unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![2, 1]);
+
+        // (b) 400 on `before_sequence` combined with a non-blank `q`.
+        let conflict = search_events(
+            State(state.clone()),
+            None,
+            None,
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: "needle".into(),
+                limit: 20,
+                before_sequence: Some(5),
+            }),
+        )
+        .await;
+        assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(conflict.into_body(), 64 * 1024).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains("before_sequence cannot be combined with a text query"),
+            "unexpected conflict body: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // (c) `before_sequence` with whitespace-only `q` succeeds.
+        let whitespace = search_events(
+            State(state.clone()),
+            None,
+            None,
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: "  \t\n ".into(),
+                limit: 2,
+                before_sequence: Some(4),
+            }),
+        )
+        .await;
+        assert_eq!(whitespace.status(), StatusCode::OK);
+        let body = to_bytes(whitespace.into_body(), 64 * 1024).await.unwrap();
+        let events: Vec<WorkstreamEvent> = serde_json::from_slice(&body).unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![3, 2]);
+
+        // (d) Scope/auth refusal still blocks when `before_sequence` is set.
+        let human = |name: &'static str| {
+            let writer = store.writer.clone();
+            async move {
+                writer
+                    .create_human_user(
+                        NewUser {
+                            username: name.into(),
+                            name: None,
+                            email: None,
+                        },
+                        UserRole::User,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let alice = human("alice").await;
+        let bob = human("bob").await;
+        let carol = human("carol").await;
+        store
+            .writer
+            .grant_memory(alice, project, ai_memory_store::GrantLevel::Write, None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .grant_memory(carol, project, ai_memory_store::GrantLevel::Read, None)
+            .await
+            .unwrap();
+
+        let refused = search_events(
+            State(state.clone()),
+            None,
+            Some(Extension(AuthorizedViewer(bob))),
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: String::new(),
+                limit: 2,
+                before_sequence: Some(5),
+            }),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(refused.into_body(), 64 * 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("event payload"));
+
+        let allowed = search_events(
+            State(state),
+            None,
+            Some(Extension(AuthorizedViewer(carol))),
+            AxumPath(run.workstream_id.to_string()),
+            Query(EventQuery {
+                q: String::new(),
+                limit: 2,
+                before_sequence: Some(5),
+            }),
+        )
+        .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        let body = to_bytes(allowed.into_body(), 64 * 1024).await.unwrap();
+        let events: Vec<WorkstreamEvent> = serde_json::from_slice(&body).unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![4, 3]);
+    }
+
+    #[tokio::test]
+    async fn prepare_run_refuses_reserved_hook_attach_lease_owner_prefix() {
+        use tower::ServiceExt as _;
+
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let make_request = |lease_owner: &str| PrepareManagedRunRequest {
+            project_id: None,
+            workspace: "default".into(),
+            project: "acme-api".into(),
+            cwd: "/repo".into(),
+            repo_fingerprint: "a".repeat(64),
+            worktree_fingerprint: "b".repeat(64),
+            legacy_repo_fingerprint: None,
+            legacy_worktree_fingerprint: None,
+            agent: AgentKind::ClaudeCode,
+            automatic_harness: false,
+            available_agents: Vec::new(),
+            workstream: None,
+            new_workstream: None,
+            force_unlock: false,
+            fresh: false,
+            lease_owner: lease_owner.into(),
+            repository_identity: None,
+        };
+
+        for spoofed in [
+            "hook-attach:spoof",
+            "HOOK-ATTACH:spoof",
+            "  hook-attach:spoof  ",
+        ] {
+            let body = serde_json::to_string(&make_request(spoofed)).unwrap();
+            let response = workstream_router(test_state(&store, temp.path()))
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/workstream/runs")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "POST /workstream/runs must refuse reserved hook-attach lease_owner {spoofed:?}"
+            );
+        }
+        let count_after_spoofs: i64 = store
+            .reader
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM managed_runs", [], |r| r.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count_after_spoofs, 0);
+
+        // Legitimate control: non-reserved `launcher:claude` succeeds with 200 OK.
+        let control_body = serde_json::to_string(&make_request("launcher:claude")).unwrap();
+        let control = workstream_router(test_state(&store, temp.path()))
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/workstream/runs")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(control_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(control.status(), StatusCode::OK);
+        let control_bytes = to_bytes(control.into_body(), 64 * 1024).await.unwrap();
+        let prepared: PrepareManagedRunResponse = serde_json::from_slice(&control_bytes).unwrap();
+        assert_eq!(prepared.workstream_name, "default");
+        let stored_owner: String = store
+            .reader
+            .with_conn(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT lease_owner FROM managed_runs WHERE id = ?1",
+                    [prepared.run_id.as_bytes()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored_owner, "launcher:claude");
+    }
+
+    #[tokio::test]
+    async fn cancel_by_lease_enforces_write_grant_operator_scope_and_refuses_hook_attach() {
+        use ai_memory_core::{ActorContext, AuthorizedViewer, IdentityKey, NewUser, UserRole};
+        use ai_memory_store::{AccessMode, GrantLevel};
+        use tower::ServiceExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "restricted-proj", None)
+            .await
+            .unwrap();
+        let other_proj = store
+            .writer
+            .get_or_create_project(ws, "other-proj", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .set_access_mode(proj, AccessMode::Restricted)
+            .await
+            .unwrap();
+
+        let make_user = |name: &str| {
+            let store = &store;
+            let name = name.to_owned();
+            async move {
+                store
+                    .writer
+                    .create_human_user(
+                        NewUser {
+                            username: name,
+                            name: None,
+                            email: None,
+                        },
+                        UserRole::User,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let alice_id = make_user("alice").await;
+        let bob_id = make_user("bob").await;
+        let reader_id = make_user("carol").await;
+        for (uid, role) in [
+            (alice_id, GrantLevel::Write),
+            (bob_id, GrantLevel::Write),
+            (reader_id, GrantLevel::Read),
+        ] {
+            store
+                .writer
+                .grant_memory(uid, proj, role, None)
+                .await
+                .unwrap();
+        }
+        store
+            .writer
+            .grant_memory(alice_id, other_proj, GrantLevel::Write, None)
+            .await
+            .unwrap();
+
+        let alice_owner = IdentityKey::User("alice".into()).storage_key();
+        let bob_owner = IdentityKey::User("bob".into()).storage_key();
+        let jail_a = "host:10:jail-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let jail_b = "host:11:jail-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+        let open_run = |project_id, name: &str, lease: &str, owner: String| {
+            let store = &store;
+            let name = name.to_owned();
+            let lease = lease.to_owned();
+            async move {
+                store
+                    .writer
+                    .prepare_workstream_run_owned(
+                        PrepareWorkstreamRun {
+                            scope_by_id: false,
+                            workspace_id: ws,
+                            project_id,
+                            repo_fingerprint: format!("fp-{name}"),
+                            worktree_fingerprint: format!("wt-{name}"),
+                            cwd: "/repo".into(),
+                            agent: AgentKind::ClaudeCode,
+                            automatic_harness: false,
+                            available_agents: Vec::new(),
+                            selection: WorkstreamSelection::New(name),
+                            lease_owner: lease,
+                        },
+                        Some(owner),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let run_a = open_run(proj, "ws-a", jail_a, alice_owner.clone()).await;
+        let run_sibling = open_run(proj, "ws-sib", jail_b, alice_owner.clone()).await;
+        let run_bob = open_run(proj, "ws-bob", jail_a, bob_owner.clone()).await;
+        let run_other_proj = open_run(other_proj, "ws-other", jail_a, alice_owner.clone()).await;
+
+        let state = test_state(&store, temp.path());
+        let call = |level: AuthLevel,
+                    viewer: Option<ai_memory_core::UserId>,
+                    actor_name: Option<&str>,
+                    project: &str,
+                    lease_owner: &str| {
+            let state = state.clone();
+            let body = serde_json::to_string(&CancelManagedRunsByLeaseRequest {
+                workspace: "default".into(),
+                project: project.into(),
+                project_id: None,
+                lease_owner: lease_owner.into(),
+            })
+            .unwrap();
+            let actor = actor_name.map(|u| ActorContext {
+                user: Some(u.into()),
+                ..ActorContext::anonymous()
+            });
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/workstream/runs/cancel-by-lease")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+                req.extensions_mut().insert(level);
+                if let Some(uid) = viewer {
+                    req.extensions_mut().insert(AuthorizedViewer(uid));
+                }
+                if let Some(actor) = actor {
+                    req.extensions_mut().insert(actor);
+                }
+                workstream_router(state).oneshot(req).await.unwrap()
+            }
+        };
+
+        // Anonymous on a restricted project is refused (403 inside the router, matching
+        // `cancel_run`/`heartbeat_run`; bearer middleware answers 401 before the router);
+        // Read-only viewer is 403; bad/hook-attach lease_owner is 400.
+        assert_eq!(
+            call(AuthLevel::Anonymous, None, None, "restricted-proj", jail_a)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                AuthLevel::User,
+                Some(reader_id),
+                Some("carol"),
+                "restricted-proj",
+                jail_a
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        for bad in ["", "  ", "hook-attach:spoof", "HOOK-ATTACH:spoof", "a\nb"] {
+            assert_eq!(
+                call(
+                    AuthLevel::User,
+                    Some(alice_id),
+                    Some("alice"),
+                    "restricted-proj",
+                    bad
+                )
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST,
+                "bad={bad:?}"
+            );
+        }
+
+        // Bob calling cancel-by-lease with `jail_a` cancels ONLY Bob's own run (`run_bob`),
+        // leaving Alice's `run_a` active!
+        let bob_resp = call(
+            AuthLevel::User,
+            Some(bob_id),
+            Some("bob"),
+            "restricted-proj",
+            jail_a,
+        )
+        .await;
+        assert_eq!(bob_resp.status(), StatusCode::OK);
+        let bob_json: CancelManagedRunsByLeaseResponse =
+            serde_json::from_slice(&to_bytes(bob_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(bob_json.cancelled_runs, 1);
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_bob.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "expired"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_a.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+
+        // Alice cancelling `jail_a` in `restricted-proj` expires ONLY `run_a`, leaving
+        // `run_sibling` and `run_other_proj` active!
+        let alice_resp = call(
+            AuthLevel::User,
+            Some(alice_id),
+            Some("alice"),
+            "restricted-proj",
+            jail_a,
+        )
+        .await;
+        assert_eq!(alice_resp.status(), StatusCode::OK);
+        let alice_json: CancelManagedRunsByLeaseResponse =
+            serde_json::from_slice(&to_bytes(alice_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(alice_json.cancelled_runs, 1);
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_a.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "expired"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_sibling.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_other_proj.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
         );
     }
 }

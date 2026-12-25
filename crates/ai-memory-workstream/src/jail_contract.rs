@@ -98,7 +98,12 @@ pub const fn ai_jail_harness_name(harness: ManagedHarness) -> Option<&'static st
         ManagedHarness::Kiro | ManagedHarness::KiroV3 => Some("kiro-cli"),
         ManagedHarness::Grok => Some("grok"),
         ManagedHarness::Antigravity => Some("antigravity"),
-        ManagedHarness::CommandCode | ManagedHarness::Copilot => None,
+        ManagedHarness::Gemini => Some("gemini"),
+        // ai-jail 3.10.1 has no preset for Qwen Code or Junie CLI.
+        ManagedHarness::CommandCode
+        | ManagedHarness::Copilot
+        | ManagedHarness::Qwen
+        | ManagedHarness::Junie => None,
     }
 }
 
@@ -124,7 +129,9 @@ const fn harness_keys(harness: ManagedHarness) -> Option<&'static [&'static str]
             "CLAUDE_CODE_OAUTH_TOKEN",
         ]),
         ManagedHarness::Codex => Some(&["OPENAI_API_KEY"]),
-        ManagedHarness::Antigravity => Some(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+        ManagedHarness::Antigravity | ManagedHarness::Gemini => {
+            Some(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+        }
         ManagedHarness::Copilot => Some(&["COPILOT_GITHUB_TOKEN"]),
         // Their keys are not in FORWARDED_ENV_NAMES; ai-jail forwards
         // XAI_API_KEY and MOONSHOT_API_KEY itself with the harness state.
@@ -136,7 +143,11 @@ const fn harness_keys(harness: ManagedHarness) -> Option<&'static [&'static str]
         | ManagedHarness::Omp
         | ManagedHarness::Kiro
         | ManagedHarness::KiroV3
-        | ManagedHarness::CommandCode => None,
+        | ManagedHarness::CommandCode
+        // Qwen Code reaches OpenAI-compatible, Anthropic, and Gemini endpoints
+        // (`--auth-type`).
+        | ManagedHarness::Qwen
+        | ManagedHarness::Junie => None,
     }
 }
 
@@ -409,7 +420,7 @@ mod tests {
         );
     }
 
-    const ALL_HARNESSES: [ManagedHarness; 14] = [
+    const ALL_HARNESSES: [ManagedHarness; 17] = [
         ManagedHarness::Claude,
         ManagedHarness::Codex,
         ManagedHarness::OpenCode,
@@ -424,6 +435,9 @@ mod tests {
         ManagedHarness::Grok,
         ManagedHarness::Antigravity,
         ManagedHarness::Copilot,
+        ManagedHarness::Gemini,
+        ManagedHarness::Qwen,
+        ManagedHarness::Junie,
     ];
 
     #[test]
@@ -438,6 +452,7 @@ mod tests {
             "omp",
             "antigravity",
             "crush",
+            "gemini",
             "grok",
             "kimi",
             "kiro-cli",
@@ -447,7 +462,10 @@ mod tests {
                 assert!(ACCEPTED.contains(&name), "{harness:?} -> {name}");
             }
         }
+        assert_eq!(ai_jail_harness_name(ManagedHarness::Gemini), Some("gemini"));
+        assert_eq!(ai_jail_harness_name(ManagedHarness::Junie), None);
         assert_eq!(ai_jail_harness_name(ManagedHarness::Copilot), None);
+        assert_eq!(ai_jail_harness_name(ManagedHarness::Qwen), None);
         assert_eq!(ai_jail_harness_name(ManagedHarness::CommandCode), None);
     }
 
@@ -492,6 +510,7 @@ mod tests {
                 "AI_MEMORY_SERVER_URL",
                 "AI_MEMORY_AUTH_TOKEN",
                 "AI_MEMORY_JAIL_NEXT_RUN",
+                "AI_MEMORY_RUN_AUTOWIRE",
             ] {
                 assert!(names.contains(&name), "{harness:?} lost {name}");
             }

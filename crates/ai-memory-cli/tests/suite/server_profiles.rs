@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use super::e2e_support::{ServerGuard, free_port, hermetic};
+use super::e2e_support::{ServerGuard, hermetic, start_serve};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ai-memory");
 const DEFAULT_SERVER: &str = "https://default.example";
@@ -74,6 +74,9 @@ impl Sandbox {
             .env("RUST_LOG", "off")
             .arg("--data-dir")
             .arg(&self.data_dir);
+        let cwd = self.home.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        cmd.current_dir(cwd);
         cmd
     }
 
@@ -282,48 +285,39 @@ struct RealServer {
 
 impl RealServer {
     async fn start(token: &'static str) -> Self {
-        let data = tempfile::tempdir().unwrap();
-        let port = free_port();
-        let base = format!("http://127.0.0.1:{port}");
-        let guard = ServerGuard(
-            hermetic(BIN)
-                .args([
-                    "serve",
-                    "--transport",
-                    "http",
-                    "--bind",
-                    &format!("127.0.0.1:{port}"),
-                    "--no-watcher",
-                ])
-                .env("AI_MEMORY_DATA_DIR", data.path())
-                .env("AI_MEMORY_HOME", data.path())
-                .env("AI_MEMORY_AUTH_TOKEN", token)
-                .env("AI_MEMORY_EMBEDDING_PROVIDER", "none")
-                .env("RUST_LOG", "off")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn serve"),
-        );
         let client = reqwest::Client::new();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if client
-                .get(format!("{base}/mcp"))
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "server on {base} never became reachable"
-            );
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
+        let data = tempfile::tempdir().unwrap();
+        // Another test can claim the port and answer HTTP before our child
+        // binds. Wait for this child's ready line before checking its token.
+        let (guard, base) = start_serve(&client, &data.path().join("serve.log"), |port| {
+            let mut cmd = hermetic(BIN);
+            cmd.args([
+                "serve",
+                "--transport",
+                "http",
+                "--bind",
+                &format!("127.0.0.1:{port}"),
+                "--no-watcher",
+            ])
+            .env("AI_MEMORY_DATA_DIR", data.path())
+            .env("AI_MEMORY_HOME", data.path())
+            .env("AI_MEMORY_AUTH_TOKEN", token)
+            .env("AI_MEMORY_EMBEDDING_PROVIDER", "none");
+            cmd
+        })
+        .await;
+        let status = client
+            .get(format!("{base}/admin/status"))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .expect("request server status")
+            .status();
+        assert!(
+            status.is_success(),
+            "server refused its own token: {status}"
+        );
         Self {
             _guard: guard,
             _data: data,

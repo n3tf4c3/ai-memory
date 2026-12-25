@@ -37,6 +37,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
         .with_store_reader(store.reader.clone());
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -47,6 +48,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -330,6 +332,7 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
             cwd: Some(std::path::PathBuf::from("/home/user/alpha-repo")),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -348,6 +351,7 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
                 body: "".into(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -366,6 +370,7 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
             cwd: Some(std::path::PathBuf::from("/home/user/beta-repo")),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -384,6 +389,7 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
                 body: "".into(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
@@ -458,6 +464,7 @@ async fn reorg_never_targets_a_reserved_scope() {
                 cwd: Some(std::path::PathBuf::from(dir)),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -550,6 +557,7 @@ async fn reorg_live_graveyards_only_default_workspace_pages() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -580,6 +588,7 @@ async fn reorg_live_graveyards_only_default_workspace_pages() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -661,6 +670,7 @@ async fn lint_dry_run_returns_lint_report_shape() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -796,6 +806,92 @@ async fn embed_missing_project_scope_does_not_create_workspace() {
     );
 }
 
+/// An abstract-only repair is visible in the live report: `embedded` counts
+/// body vectors, so without `abstracts_embedded` the run that wrote the
+/// missing abstract vector reported no work at all (#3042).
+#[tokio::test]
+async fn embed_reports_an_abstract_only_repair() {
+    let tmp = TempDir::new().unwrap();
+    let (mut state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let alpha = store
+        .writer
+        .get_or_create_project(ws, "alpha", None)
+        .await
+        .unwrap();
+    state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: alpha,
+            path: PagePath::new("notes/a.md").unwrap(),
+            frontmatter: serde_json::json!({
+                "title": "A",
+                "tier": "semantic",
+                "abstract": "one-line summary for the abstract stream",
+            }),
+            body: "alpha content".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("A".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    state.embedder = Some(Arc::new(SyntheticEmbedder::new(64)));
+    let embed = |dry_run: bool| {
+        let state = state.clone();
+        async move {
+            let resp = post(
+                state,
+                "/admin/embed",
+                json!({ "workspace": "default", "project": "alpha", "dry_run": dry_run }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            body_json(resp).await
+        }
+    };
+
+    let first = embed(false).await;
+    assert_eq!(first["embedded"], 1, "{first}");
+    assert_eq!(first["abstracts_embedded"], 1, "{first}");
+
+    // Keep the body vector, drop only the abstract vector.
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    let removed = conn
+        .execute("DELETE FROM page_abstract_embeddings", [])
+        .unwrap();
+    assert_eq!(removed, 1);
+
+    let preview = embed(true).await;
+    assert_eq!(preview["would_embed"], 1, "{preview}");
+    assert_eq!(preview["abstracts_embedded"], 0, "{preview}");
+
+    let repair = embed(false).await;
+    assert_eq!(repair["embedded"], 0, "body vector was current: {repair}");
+    assert_eq!(repair["abstracts_embedded"], 1, "{repair}");
+    assert_eq!(repair["failed"], 0, "{repair}");
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM page_abstract_embeddings", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+
+    let repeat = embed(false).await;
+    assert_eq!(repeat["skipped"], 1, "{repeat}");
+    assert_eq!(repeat["abstracts_embedded"], 0, "{repeat}");
+}
+
 #[tokio::test]
 async fn embed_all_projects_rebuilds_workspace_projects() {
     let tmp = TempDir::new().unwrap();
@@ -831,6 +927,7 @@ async fn embed_all_projects_rebuilds_workspace_projects() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -849,6 +946,7 @@ async fn embed_all_projects_rebuilds_workspace_projects() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -942,6 +1040,7 @@ async fn commit_with_new_page_returns_committed_true_and_40char_oid() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -993,6 +1092,7 @@ async fn checkpoints_list_and_restore_page_round_trip() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -1013,6 +1113,7 @@ async fn checkpoints_list_and_restore_page_round_trip() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -1120,6 +1221,7 @@ async fn check_restore_source_is_pinned_before_the_backup(source: &str) {
                 author_id: None,
                 actor: ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -1226,6 +1328,7 @@ async fn restore_page_from_an_unknown_rev_is_404_and_writes_no_checkpoint() {
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     };
     state
         .wiki
@@ -1311,6 +1414,7 @@ async fn check_session_restore(source: &str, case: SessionRestoreCase) {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1328,6 +1432,7 @@ async fn check_session_restore(source: &str, case: SessionRestoreCase) {
         author_id: None,
         actor: ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     };
     if matches!(
         case,

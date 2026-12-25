@@ -276,10 +276,12 @@ the ownership stamped on handoffs and sessions all ask this same question.
 ## MCP client activity
 
 `GET /admin/activity/by-client` reports server-wide MCP tool calls rather than
-lifecycle sessions or project-owned data. Stateful HTTP and stdio use the
-sanitized MCP `clientInfo.name`; stateless requests fall back to an
-authenticated proxy's actor-agent label and then `unknown`. Results have the
-stable shape
+lifecycle sessions or project-owned data. A 2026-07-28 request is labelled by
+the client info in its `_meta`; stateful HTTP and stdio sessions use the
+`clientInfo.name` from their `initialize` handshake. Both names are sanitized.
+A request with neither (a stateless legacy call, or a 2026-07-28 call without
+the optional client info) falls back to an authenticated proxy's actor-agent
+label and then `unknown`. Results have the stable shape
 `{"by_client":[{"client":"claude-code","reads":12,"writes":3}]}` and are
 ordered by total calls, then client name.
 
@@ -325,7 +327,9 @@ ON:
 - a `memory_write_page` call naming the SHARED slot is namespaced into your
   own prefix, exactly as the engine would (the response reports the path the
   page actually got), and writing into another operator's namespace is refused
-  (admins may still curate any namespace, the shared slot included).
+  (admins may still curate any namespace, the shared slot included). A
+  `scope: "profile"` write is not namespaced: `profile/_slots/…` is not a slot,
+  and the profile read and delete use the path as given.
 
 With it OFF a nested slot path means nothing in particular: every slot goes
 into every brief, exactly as before the feature existed, so turning it back
@@ -770,7 +774,7 @@ what they may reach (#708):
 | Mode | Who reaches the project |
 |---|---|
 | `open` (default) | Every authenticated user, which is what every project was before access modes existed. |
-| `restricted` | The root operator, the user who created it, and users holding a grant on it. |
+| `restricted` | The root operator, the user who created it, and users holding a grant on it or on its workspace. |
 
 Every existing project is `open` after upgrading, so nothing changes until an
 operator restricts one:
@@ -795,6 +799,32 @@ ones who should keep access; nothing is granted automatically.
   its workspace takes its grants with it. Every grant, level change and revoke
   is recorded in the audit log (`grant_access` / `revoke_access`, with who did
   it), so "who could reach this, and since when" stays answerable.
+- **A workspace grant** covers every project of a workspace, including the
+  ones created after it (#2444). Ask for it by name with `--all-projects` in
+  place of `--project`:
+
+  ```sh
+  ai-memory user grant  --user alice --workspace acme --all-projects --level write
+  ai-memory user revoke --user alice --workspace acme --all-projects
+  ```
+
+  Leaving `--project` out without `--all-projects` is an error, so a forgotten
+  flag never widens a grant. Over REST the same routes take
+  `"all_projects": true` in place of `"project"`.
+
+  A user who holds a project grant and a workspace grant gets the higher
+  level. The two are separate: revoking the workspace grant leaves project
+  grants in force, and revoking a project grant leaves the workspace grant.
+  `user grants` and `project grants` list workspace grants as `workspace/*`
+  rows; the REST listings return them in a separate `workspace_grants` array.
+
+  A workspace grant has four limits. It never reaches a project of another
+  workspace. It never reaches private per-operator `_profile.<user_id>` scopes.
+  It does not allow writing the workspace's shared `_profile` scope, which
+  still needs root or a `write` grant on that project. And it follows the
+  workspace, not the project: a project moved to another workspace comes under
+  that workspace's grants. Changes are recorded in the audit log as
+  `grant_workspace_access` / `revoke_workspace_access`.
 - **Cross-project messages** respect access too: delivering into a restricted
   project's inbox needs `write` on it (otherwise the mailbox would be a way
   around its grants), and so do popping its inbox and cancelling its outbox,

@@ -158,6 +158,272 @@ fn replacement_refresh_preserves_claude_hook_endpoint_and_auth() -> anyhow::Resu
     Ok(())
 }
 
+/// The same refresh for agents other than Claude Code: Codex (nested JSON
+/// hooks), Cursor (flat JSON hooks) and Kimi Code (`[[hooks]]` in TOML).
+/// Installed against a remote server with a team token, they keep both
+/// across `upgrade-refresh-hooks` even when a different bearer is configured;
+/// a configured server URL still re-renders them.
+#[test]
+fn replacement_refresh_preserves_other_agents_hook_endpoint_and_auth() -> anyhow::Result<()> {
+    use std::fs;
+    use std::path::Path;
+
+    use crate::e2e_support::hermetic;
+
+    const BIN: &str = env!("CARGO_BIN_EXE_ai-memory");
+    const HOOK_URL: &str = "https://memory.example.invalid/team";
+    const CONFIG_URL: &str = "https://configured.example.invalid";
+    const HOOK_TOKEN: &str = "aim_test_installed_hook_token";
+    const CONFIG_TOKEN: &str = "aim_test_configured_token";
+    let fixture = tempfile::tempdir()?;
+    let home = fixture.path();
+    let data = home.join("data");
+    let agents = [
+        ("codex", home.join(".codex").join("hooks.json")),
+        ("cursor", home.join(".cursor").join("hooks.json")),
+        ("kimi-code", home.join(".kimi-code").join("config.toml")),
+    ];
+    for (_, path) in &agents {
+        fs::create_dir_all(path.parent().expect("config dir"))?;
+    }
+    let hooks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hooks");
+    let command = || {
+        let mut cmd = hermetic(BIN);
+        cmd.arg("--data-dir")
+            .arg(&data)
+            .args(["--language", "en"])
+            .env("HOME", home)
+            .env("AI_MEMORY_HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("APPDATA", home.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", home.join("AppData/Local"))
+            .current_dir(home);
+        cmd
+    };
+    // A hooks file's text with JSON escapes undone: Cursor's writer escapes
+    // `/`, which would hide every URL from a plain text count.
+    let text = |path: &Path| -> anyhow::Result<String> {
+        let raw = fs::read_to_string(path)?;
+        Ok(match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(value) => serde_json::to_string(&value)?,
+            Err(_) => raw,
+        })
+    };
+    fn plant(value: &mut serde_json::Value, from: &str, to: &str) -> bool {
+        match value {
+            serde_json::Value::String(text) if text.contains(from) => {
+                *text = text.replace(from, to);
+                true
+            }
+            // Every command, not the first match `any` would stop at.
+            serde_json::Value::Array(items) => {
+                let mut hit = false;
+                for item in items {
+                    hit |= plant(item, from, to);
+                }
+                hit
+            }
+            serde_json::Value::Object(map) => {
+                let mut hit = false;
+                for item in map.values_mut() {
+                    hit |= plant(item, from, to);
+                }
+                hit
+            }
+            _ => false,
+        }
+    }
+    let mut installed = Vec::new();
+    for (agent, path) in &agents {
+        let output = command()
+            .args(["install-hooks", "--agent", agent])
+            .args(["--server-url", HOOK_URL, "--auth-token", HOOK_TOKEN])
+            .arg("--hooks-dir")
+            .arg(&hooks)
+            .arg("--apply")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{agent} hook install failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written = text(path)?;
+        assert!(written.matches(HOOK_URL).count() > 1, "{agent}: {written}");
+        assert!(!written.contains(HOOK_TOKEN), "{agent}: {written}");
+        installed.push(written.matches(HOOK_URL).count());
+    }
+    let token_file = data.join("auth-token");
+    let original_token = fs::read(&token_file)?;
+    // An older executable in the JSON hooks shows the refresh re-rendered
+    // them rather than skipping the agent.
+    let old_exe = if cfg!(windows) {
+        r"C:\old\ai-memory.exe"
+    } else {
+        "/opt/old/ai-memory"
+    };
+    for (agent, path) in &agents[..2] {
+        let mut hooks: serde_json::Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+        let planted = plant(&mut hooks, BIN, old_exe);
+        assert!(planted || cfg!(windows), "{agent}: no command names {BIN}");
+        fs::write(path, serde_json::to_vec(&hooks)?)?;
+    }
+
+    let output = command()
+        .arg("upgrade-refresh-hooks")
+        .env("AI_MEMORY_AUTH_TOKEN", CONFIG_TOKEN)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "hook refresh failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for ((agent, path), count) in agents.iter().zip(&installed) {
+        let refreshed = text(path)?;
+        assert!(!refreshed.contains(old_exe), "{agent}: {refreshed}");
+        assert_eq!(
+            refreshed.matches(HOOK_URL).count(),
+            *count,
+            "{agent}: {refreshed}"
+        );
+        assert!(
+            !refreshed.contains("127.0.0.1:49374"),
+            "{agent}: {refreshed}"
+        );
+    }
+    assert_eq!(fs::read(&token_file)?, original_token);
+
+    let output = command()
+        .arg("upgrade-refresh-hooks")
+        .env("AI_MEMORY_SERVER_URL", CONFIG_URL)
+        .env("AI_MEMORY_AUTH_TOKEN", CONFIG_TOKEN)
+        .output()?;
+    assert!(output.status.success(), "configured hook refresh failed");
+    for ((agent, path), count) in agents.iter().zip(&installed) {
+        let refreshed = text(path)?;
+        assert_eq!(
+            refreshed.matches(CONFIG_URL).count(),
+            *count,
+            "{agent}: {refreshed}"
+        );
+        assert!(!refreshed.contains(HOOK_URL), "{agent}: {refreshed}");
+    }
+    assert_eq!(fs::read_to_string(&token_file)?.trim(), CONFIG_TOKEN);
+    Ok(())
+}
+
+/// DSH's hook commands live in the `hooks.json` its `--apply` generates beside
+/// the staged scripts, not in a file of DSH's own, and DSH has no MCP entry
+/// to infer an endpoint from. The refresh must read that generated file.
+#[test]
+fn replacement_refresh_preserves_dsh_generated_hook_endpoint() -> anyhow::Result<()> {
+    use std::fs;
+    use std::path::Path;
+
+    use crate::e2e_support::hermetic;
+
+    const BIN: &str = env!("CARGO_BIN_EXE_ai-memory");
+    const HOOK_URL: &str = "https://memory.example.invalid/team";
+    const HOOK_TOKEN: &str = "aim_test_installed_hook_token";
+    const CONFIG_TOKEN: &str = "aim_test_configured_token";
+    let fixture = tempfile::tempdir()?;
+    let home = fixture.path();
+    let data = home.join("data");
+    let hooks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hooks");
+    let command = || {
+        let mut cmd = hermetic(BIN);
+        cmd.arg("--data-dir")
+            .arg(&data)
+            .args(["--language", "en"])
+            .env("HOME", home)
+            .env("AI_MEMORY_HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("APPDATA", home.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", home.join("AppData/Local"))
+            .current_dir(home);
+        cmd
+    };
+    let output = command()
+        .args(["install-hooks", "--agent", "dsh"])
+        .args(["--server-url", HOOK_URL, "--auth-token", HOOK_TOKEN])
+        .arg("--hooks-dir")
+        .arg(&hooks)
+        .arg("--apply")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "dsh hook install failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Staged under the data dir, or under the user's data dir when the test
+    // itself runs in a container (`hook_staging_root`).
+    let generated = [
+        data.join("hooks/dsh/hooks.json"),
+        home.join(".local/share/ai-memory/hooks/dsh/hooks.json"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+    .expect("install-hooks --agent dsh generated hooks.json");
+    let written = fs::read_to_string(&generated)?;
+    let installed = written.matches(HOOK_URL).count();
+    assert!(installed > 1);
+    // An older executable shows the refresh re-rendered the file rather than
+    // skipping DSH.
+    let old_exe = if cfg!(windows) {
+        r"C:\old\ai-memory.exe"
+    } else {
+        "/opt/old/ai-memory"
+    };
+    let mut hooks: serde_json::Value = serde_json::from_str(&written)?;
+    let commands = hooks["hooks"]
+        .as_object_mut()
+        .expect("hooks keyed by event")
+        .values_mut()
+        .filter_map(serde_json::Value::as_array_mut)
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .get_mut("hooks")
+                .and_then(serde_json::Value::as_array_mut)
+        })
+        .flatten()
+        .filter_map(|handler| handler.get_mut("command"));
+    let mut planted = false;
+    for command in commands {
+        if let Some(text) = command.as_str().filter(|text| text.contains(BIN)) {
+            *command = serde_json::Value::String(text.replace(BIN, old_exe));
+            planted = true;
+        }
+    }
+    assert!(planted || cfg!(windows), "no command names {BIN}");
+    fs::write(&generated, serde_json::to_vec(&hooks)?)?;
+    let token_file = data.join("auth-token");
+    let original_token = fs::read(&token_file)?;
+
+    let output = command()
+        .arg("upgrade-refresh-hooks")
+        .env("AI_MEMORY_AUTH_TOKEN", CONFIG_TOKEN)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "hook refresh failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let refreshed = fs::read_to_string(&generated)?;
+    assert!(!refreshed.contains(old_exe), "{refreshed}");
+    assert_eq!(
+        refreshed.matches(HOOK_URL).count(),
+        installed,
+        "{refreshed}"
+    );
+    assert!(!refreshed.contains("127.0.0.1:49374"), "{refreshed}");
+    assert_eq!(fs::read(&token_file)?, original_token);
+    Ok(())
+}
+
 /// Spawns a loopback release fixture and a real CLI subprocess: seconds,
 /// not milliseconds — slow tier (`cargo tf` / CI), not the everyday loop.
 mod slow {
@@ -395,7 +661,7 @@ mod slow {
     async fn native_upgrade_replaces_binary_and_sibling_hooks_from_fixture() {
         let asset = host_asset_name().to_string();
         let archive = Arc::new(build_release_archive());
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let checksum_body = format!("{hash}  {asset}\n");
         let fixture = ReleaseFixture {
             asset: asset.clone(),
@@ -470,7 +736,7 @@ mod slow {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let fixture = ReleaseFixture {
             checksum_body: format!("{hash}  {asset}\n"),
             asset,
@@ -560,6 +826,170 @@ mod slow {
         server.abort();
     }
 
+    /// #2762: the post-upgrade hook refresh persists `[auth].bearer_token_file`
+    /// even when the upgrading shell exports a different (here root)
+    /// `AI_MEMORY_AUTH_TOKEN`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_upgrade_keeps_bearer_token_file_over_ambient_auth_token_during_hook_refresh() {
+        upgrade_refreshes_hook_credentials(RefreshAuth::TokenFile).await;
+    }
+
+    /// Control for the test above: an install whose only credential is
+    /// `AI_MEMORY_AUTH_TOKEN` refreshes with the token the upgrading shell
+    /// exports now, so a rotated env token still reaches the hooks.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_upgrade_refreshes_an_env_only_install_with_the_rotated_auth_token() {
+        upgrade_refreshes_hook_credentials(RefreshAuth::EnvOnly).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RefreshAuth {
+        /// `[auth].bearer_token_file` names the hook credential.
+        TokenFile,
+        /// No token in config: `AI_MEMORY_AUTH_TOKEN` is the only credential.
+        EnvOnly,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn upgrade_refreshes_hook_credentials(auth: RefreshAuth) {
+        let asset = host_asset_name().to_string();
+        let replacement = fs::read(BIN).expect("read replacement binary");
+        let archive = Arc::new(build_release_archive_with_binary(&replacement));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
+        let fixture = ReleaseFixture {
+            checksum_body: format!("{hash}  {asset}\n"),
+            asset,
+            archive,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind release fixture");
+        let addr = listener.local_addr().expect("fixture addr");
+        let app = Router::new()
+            .route("/releases/latest/tag", get(latest_tag))
+            .route("/releases/download/{tag}/{name}", get(download))
+            .with_state(fixture);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("fixture serve");
+        });
+
+        let prefix = tempfile::tempdir().expect("install prefix");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let home = tempfile::tempdir().expect("home");
+        let exe = install_writable_prefix(prefix.path());
+        fs::remove_dir_all(prefix.path().join("bin/hooks")).expect("remove sibling hooks");
+        let hooks_source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("hooks");
+        let settings = home.path().join(".claude/settings.json");
+
+        let config_path = data_dir.path().join("config.toml");
+        let remote = "https://memory.example.invalid/team";
+        let (installed_token, ambient_token, expected_token) = match auth {
+            RefreshAuth::TokenFile => {
+                let agent_token_file = data_dir.path().join("agentes.token");
+                fs::write(&agent_token_file, "aim_agent_least_privilege\n")
+                    .expect("write agent token");
+                fs::write(
+                    &config_path,
+                    format!(
+                        "server_url = \"{remote}\"\n\n[auth]\nbearer_token_file = \"{}\"\n",
+                        agent_token_file.display()
+                    ),
+                )
+                .expect("write config.toml");
+                (None, "aim_root_admin_override", "aim_agent_least_privilege")
+            }
+            RefreshAuth::EnvOnly => {
+                fs::write(&config_path, format!("server_url = \"{remote}\"\n"))
+                    .expect("write config.toml");
+                (
+                    Some("aim_env_token_before_rotation"),
+                    "aim_env_token_rotated",
+                    "aim_env_token_rotated",
+                )
+            }
+        };
+
+        let mut install = hermetic(exe.to_str().expect("utf-8 exe path"));
+        install
+            .arg("--data-dir")
+            .arg(data_dir.path())
+            .arg("--config")
+            .arg(&config_path)
+            .args(["install-hooks", "--agent", "claude-code", "--hooks-dir"])
+            .arg(&hooks_source)
+            .arg("--apply")
+            .env("HOME", home.path());
+        if let Some(token) = installed_token {
+            install.env("AI_MEMORY_AUTH_TOKEN", token);
+        }
+        let installed = tokio::process::Command::from(install)
+            .output()
+            .await
+            .expect("install initial hooks");
+        assert!(
+            installed.status.success(),
+            "initial hook install failed: {}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        let token_file = data_dir.path().join("auth-token");
+        let header_file = data_dir.path().join("auth-header");
+        assert_eq!(
+            fs::read_to_string(&token_file).expect("read auth-token"),
+            installed_token.unwrap_or("aim_agent_least_privilege")
+        );
+
+        // Corrupt settings so the test proves the post-upgrade refresh actually ran.
+        let clean = fs::read_to_string(&settings).expect("read initial settings");
+        let exe_text = exe.to_string_lossy();
+        let corrupted = clean.replace(exe_text.as_ref(), &format!("{} (deleted)", exe.display()));
+        assert_ne!(clean, corrupted, "fixture did not corrupt any hook path");
+        fs::write(&settings, corrupted).expect("plant deleted-path suffix");
+
+        let base = format!("http://{addr}/releases");
+        let mut upgrade = hermetic(exe.to_str().expect("utf-8 exe path"));
+        upgrade
+            .arg("--data-dir")
+            .arg(data_dir.path())
+            .arg("--config")
+            .arg(&config_path)
+            .args(["upgrade", "--version", TAG, "--force"])
+            .env("AI_MEMORY_RELEASE_BASE_URL", &base)
+            .env("AI_MEMORY_AUTH_TOKEN", ambient_token)
+            .env("HOME", home.path());
+        let output = tokio::process::Command::from(upgrade)
+            .output()
+            .await
+            .expect("spawn upgrade");
+        assert!(
+            output.status.success(),
+            "upgrade failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let refreshed = fs::read_to_string(&settings).expect("read refreshed settings");
+        assert!(!refreshed.contains(" (deleted)"), "{refreshed}");
+        assert!(refreshed.contains(remote), "{refreshed}");
+        assert_eq!(
+            fs::read_to_string(&token_file).expect("read auth-token after upgrade"),
+            expected_token,
+            "the refresh persisted the wrong auth-token"
+        );
+        assert_eq!(
+            fs::read_to_string(&header_file).expect("read auth-header after upgrade"),
+            format!("Authorization: Bearer {expected_token}\n"),
+            "the refresh persisted the wrong auth-header"
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn native_upgrade_refreshes_only_owned_generated_integrations() {
         fn generated_path(home: &Path, agent: &str) -> PathBuf {
@@ -592,7 +1022,7 @@ mod slow {
         fn write_old_owned(home: &Path, agent: &str) {
             let path = generated_path(home, agent);
             fs::create_dir_all(path.parent().expect("generated parent")).expect("mkdir generated");
-            let assistant = if agent == "opencode2" {
+            let assistant = if matches!(agent, "opencode2" | "omp") {
                 "const CAPTURE_ASSISTANT = true;\n"
             } else {
                 ""
@@ -601,6 +1031,7 @@ mod slow {
                 path,
                 format!(
                     "// Auto-generated by `ai-memory install-hooks --agent {agent} --apply`.\n\
+                     const SERVER = \"http://127.0.0.1:49374\".replace(/\\/+$/, \"\");\n\
                      const AGENT = \"{}\";\n\
                      const DEFAULT_PROJECT_STRATEGY = \"repo-root\";\n\
                      {assistant}old-render\n",
@@ -654,7 +1085,7 @@ mod slow {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let fixture = ReleaseFixture {
             checksum_body: format!("{hash}  {asset}\n"),
             asset,
@@ -700,9 +1131,10 @@ mod slow {
                 "{agent} lost capture mode"
             );
         }
-        let opencode2 =
-            fs::read_to_string(generated_path(home.path(), "opencode2")).expect("read OpenCode 2");
-        assert!(opencode2.contains("const CAPTURE_ASSISTANT = true;"));
+        for agent in ["opencode2", "omp"] {
+            let content = fs::read_to_string(generated_path(home.path(), agent)).unwrap();
+            assert!(content.contains("const CAPTURE_ASSISTANT = true;"));
+        }
         assert_eq!(
             fs::read_to_string(generated_path(home.path(), "opencode"))
                 .expect("read unowned plugin"),

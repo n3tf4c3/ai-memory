@@ -60,9 +60,11 @@ Methods: `pages.patch`
 |---|---|
 | `workspace` | `workspace` |
 | `project` | `project` |
+| `scope` | `scope` |
 | `path` | `path` |
 | `expected_page_id` | `expectedPageId` |
 | `edits` | `edits` |
+| `pinned` | `pinned` |
 
 ## `memory_read_page`
 
@@ -139,7 +141,7 @@ Methods: `handoffs.begin`
 
 ## `memory_handoff_list`
 
-Methods: `handoffs.list`
+Methods: `handoffs.list`, `handoffs.history`
 
 | Wire name | SDK name |
 |---|---|
@@ -147,6 +149,10 @@ Methods: `handoffs.list`
 | `project` | `project` |
 | `any_owner` | `anyOwner` |
 | `limit` | `limit` |
+| `state` | `state` |
+| `accepted_by_session` | `acceptedBySession` |
+| `after` | `after` |
+| `metadata_only` | `metadataOnly` |
 
 ## `memory_handoff_accept`
 
@@ -179,6 +185,7 @@ Methods: `recent`
 | `workspace` | `workspace` |
 | `project` | `project` |
 | `limit` | `limit` |
+| `path_prefix` | `pathPrefix` |
 
 ## `memory_message_send`
 
@@ -189,6 +196,10 @@ Methods: `messages.send`
 | `to_workspace` | `toWorkspace` |
 | `to_project` | `toProject` |
 | `to_agent` | `toAgent` |
+| `to_session` | `toSession` |
+| `to_environment` | `toEnvironment` |
+| `expires_at` | `expiresAt` |
+| `broadcast` | `broadcast` |
 | `from_workspace` | `fromWorkspace` |
 | `from_project` | `fromProject` |
 | `from_agent` | `fromAgent` |
@@ -196,10 +207,11 @@ Methods: `messages.send`
 | `subject` | `subject` |
 | `nature` | `nature` |
 | `evidence` | `evidence` |
+| `intent` | `intent` |
 
 ## `memory_message_list`
 
-Methods: `messages.list`
+Methods: `messages.list`, `messages.receipt`
 
 | Wire name | SDK name |
 |---|---|
@@ -208,6 +220,11 @@ Methods: `messages.list`
 | `box` | `box` |
 | `limit` | `limit` |
 | `after_id` | `afterId` |
+| `claimable_only` | `claimableOnly` |
+| `receipt_for` | `receiptFor` |
+| `agent` | `agent` |
+| `session_id` | `sessionId` |
+| `environment` | `environment` |
 
 ## `memory_message_pop`
 
@@ -219,6 +236,8 @@ Methods: `messages.pop`
 | `project` | `project` |
 | `message_id` | `messageId` |
 | `agent` | `agent` |
+| `session_id` | `sessionId` |
+| `environment` | `environment` |
 
 ## `memory_message_cancel`
 
@@ -241,6 +260,7 @@ Methods: `briefing`
 | `recent_pages_limit` | `recentPagesLimit` |
 | `recent_sessions_limit` | `recentSessionsLimit` |
 | `settled_first` | `settledFirst` |
+| `include_lease_state` | `includeLeaseState` |
 
 ## `memory_explore`
 

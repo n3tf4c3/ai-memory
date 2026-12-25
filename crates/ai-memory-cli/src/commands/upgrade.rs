@@ -33,6 +33,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use ai_memory_core::lower_hex;
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use flate2::read::GzDecoder;
@@ -100,9 +101,15 @@ pub async fn run(config: &Config, config_path: Option<&Path>, args: UpgradeArgs)
 
 /// Refresh staged and generated integrations from the replacement process.
 /// This is reached only through the hidden `upgrade-refresh-hooks` command.
+///
+/// The refresh rewrites persisted hook credentials, so it reads them through
+/// [`Config::for_persistent_wiring`]: an ambient `AI_MEMORY_AUTH_TOKEN` cannot
+/// replace a configured `[auth].bearer_token_file`, while an env-only install
+/// still refreshes with its env token (#2762).
 pub(crate) fn refresh_after_replace(config: &Config) -> Result<()> {
-    refresh_staged_hooks(config)?;
-    refresh_generated_integrations(config);
+    let config = config.for_persistent_wiring();
+    refresh_staged_hooks(&config)?;
+    refresh_generated_integrations(&config);
     Ok(())
 }
 
@@ -357,14 +364,16 @@ fn package_managed_refusal(exe: &Path) -> Option<String> {
         ));
     }
     let path_str = exe.to_string_lossy();
-    for prefix in package_managed_prefixes() {
-        if path_str.starts_with(prefix) {
-            return Some(format!(
-                "refusing to self-upgrade a package-managed install at {}; \
-                 use your package manager (Homebrew, AUR, apt, …) instead",
-                exe.display()
-            ));
-        }
+    if crate::install_layout::is_homebrew_cellar_path(exe)
+        || package_managed_prefixes()
+            .iter()
+            .any(|prefix| path_str.starts_with(prefix))
+    {
+        return Some(format!(
+            "refusing to self-upgrade a package-managed install at {}; \
+             use your package manager (Homebrew, AUR, apt, …) instead",
+            exe.display()
+        ));
     }
     None
 }
@@ -455,10 +464,62 @@ async fn resolve_tag(fetcher: &ReqwestFetcher, base: &str, pinned: Option<&str>)
     if let Some(pinned) = pinned {
         return normalize_pinned_tag(pinned);
     }
-    if base.contains("github.com") {
-        return fetch_github_latest_tag(fetcher).await;
+    match latest_tag_source(base)? {
+        LatestTagSource::GithubApi(api) => fetch_github_latest_tag(fetcher, &api).await,
+        LatestTagSource::Text(url) => fetch_text_latest_tag(fetcher, &url).await,
     }
-    fetch_text_latest_tag(fetcher, base).await
+}
+
+/// Where `upgrade` reads the latest release tag for a release base.
+#[derive(Debug, PartialEq, Eq)]
+enum LatestTagSource {
+    /// The GitHub REST API's latest-release JSON.
+    GithubApi(String),
+    /// A plain-text `{base}/latest/tag` endpoint.
+    Text(String),
+}
+
+/// A `github.com` base asks the API of the repository it names, so a fork's
+/// releases page resolves the fork's latest tag; any other base serves
+/// `{base}/latest/tag` (#3061).
+fn latest_tag_source(base: &str) -> Result<LatestTagSource> {
+    let github = reqwest::Url::parse(base)
+        .ok()
+        .filter(|url| matches!(url.host_str(), Some("github.com" | "www.github.com")));
+    let Some(url) = github else {
+        return Ok(LatestTagSource::Text(format!("{base}/latest/tag")));
+    };
+    let segments: Vec<&str> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.as_slice() {
+        [owner, repo, "releases"] if is_github_name(owner) && is_github_name(repo) => Ok(
+            LatestTagSource::GithubApi(github_latest_release_api(&format!("{owner}/{repo}"))),
+        ),
+        _ => bail!(
+            "release_base_url {base} is on github.com but is not a repository's \
+             releases page; use https://github.com/<owner>/<repo>/releases"
+        ),
+    }
+}
+
+/// GitHub owner and repository names are ASCII letters, digits, `-`, `_`
+/// and `.`; anything else (percent-encoding, `..`) is not a repository the
+/// API path may name.
+fn is_github_name(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn github_latest_release_api(owner_repo: &str) -> String {
+    format!("https://api.github.com/repos/{owner_repo}/releases/latest")
 }
 
 fn normalize_pinned_tag(pinned: &str) -> Result<String> {
@@ -473,10 +534,9 @@ fn normalize_pinned_tag(pinned: &str) -> Result<String> {
     })
 }
 
-async fn fetch_github_latest_tag(fetcher: &ReqwestFetcher) -> Result<String> {
-    let api = format!("https://api.github.com/repos/{RELEASE_OWNER_REPO}/releases/latest");
+async fn fetch_github_latest_tag(fetcher: &ReqwestFetcher, api: &str) -> Result<String> {
     let body = fetcher
-        .get_text(&api)
+        .get_text(api)
         .await
         .context("fetching latest release")?;
     let json: serde_json::Value =
@@ -488,11 +548,9 @@ async fn fetch_github_latest_tag(fetcher: &ReqwestFetcher) -> Result<String> {
     Ok(tag.to_string())
 }
 
-async fn fetch_text_latest_tag(fetcher: &ReqwestFetcher, base: &str) -> Result<String> {
-    // Prefer the GitHub API when talking to github.com; for a test base URL
-    // fall back to a `{base}/latest/tag` text endpoint.
+async fn fetch_text_latest_tag(fetcher: &ReqwestFetcher, url: &str) -> Result<String> {
     let tag = fetcher
-        .get_text(&format!("{base}/latest/tag"))
+        .get_text(url)
         .await
         .context("fetching latest tag")?
         .trim()
@@ -526,7 +584,7 @@ fn parse_sha256_sidecar(text: &str, expected_filename: &str) -> Result<String> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
 }
 
 fn extract_release_archive(bytes: &[u8], dest: &Path, asset: &str) -> Result<()> {
@@ -571,7 +629,10 @@ fn extract_release_zip(bytes: &[u8], dest: &Path) -> Result<()> {
             .by_index(i)
             .with_context(|| format!("reading zip entry {i}"))?;
         let Some(enclosed) = file.enclosed_name() else {
-            bail!("release archive contains unsafe path: {}", file.name());
+            bail!(
+                "release archive contains unsafe path: {}",
+                String::from_utf8_lossy(file.name_raw())
+            );
         };
         if file.is_symlink() {
             bail!(
@@ -1032,23 +1093,56 @@ fn refresh_generated_integrations(config: &Config) {
 /// before rather than guessed into another dialect.
 fn refresh_generated_integration(config: &Config, agent: AgentChoice, path: &Path) -> Result<()> {
     let mut args = apply_hooks_args(agent);
-    if agent == AgentChoice::Openclaw {
+    // With no configured `server_url`, keep the endpoint the file already
+    // names, as Claude Code's hooks do, rather than the loopback default (#2374).
+    // If the file cannot be read or its baked SERVER URL cannot be recovered,
+    // fail without overwriting so the caller retains the existing file and
+    // prints the reapply hint.
+    let preserved_url = if !config.server_url_configured() {
+        let content = fs::read_to_string(path).with_context(|| {
+            format!(
+                "could not read {} to preserve its configured server URL",
+                path.display()
+            )
+        })?;
+        let Some(url) = install_hooks::baked_generated_server_url(&content) else {
+            bail!(
+                "could not recover the server URL from {}; keeping the existing integration",
+                path.display()
+            );
+        };
+        Some(url)
+    } else {
+        None
+    };
+
+    let dialect = if agent == AgentChoice::Openclaw {
         args.config_file = path.parent().map(Path::to_path_buf);
-        return install_hooks::run(config, args);
+        None
+    } else {
+        args.config_file = Some(path.to_path_buf());
+        if agent == AgentChoice::OpenCode {
+            let child_env = super::run::EffectiveChildEnv::from_runtime(&config.runtime_env);
+            let dialect = super::opencode_dialect::resolve_generic(None, &child_env)
+                .map_or(ai_memory_workstream::OpenCodeDialect::V1, |resolved| {
+                    resolved.dialect
+                });
+            if dialect == ai_memory_workstream::OpenCodeDialect::V2 {
+                args.config_file = Some(path.with_file_name("ai-memory-opencode2.ts"));
+            }
+            Some(dialect)
+        } else {
+            None
+        }
+    };
+
+    match preserved_url {
+        Some(url) => install_hooks::run_with_preserved_hook_url(config, args, dialect, &url),
+        None => match dialect {
+            Some(dialect) => install_hooks::run_with_opencode_dialect(config, args, Some(dialect)),
+            None => install_hooks::run(config, args),
+        },
     }
-    args.config_file = Some(path.to_path_buf());
-    if agent != AgentChoice::OpenCode {
-        return install_hooks::run(config, args);
-    }
-    let child_env = super::run::EffectiveChildEnv::from_runtime(&config.runtime_env);
-    let dialect = super::opencode_dialect::resolve_generic(None, &child_env)
-        .map_or(ai_memory_workstream::OpenCodeDialect::V1, |resolved| {
-            resolved.dialect
-        });
-    if dialect == ai_memory_workstream::OpenCodeDialect::V2 {
-        args.config_file = Some(path.with_file_name("ai-memory-opencode2.ts"));
-    }
-    install_hooks::run_with_opencode_dialect(config, args, Some(dialect))
 }
 
 fn default_generated_integration_path(agent: AgentChoice) -> Result<PathBuf> {
@@ -1137,7 +1231,15 @@ fn refresh_agent_list(config: &Config, agents: &StagedAgentList) {
 }
 
 fn apply_staged_agent_hooks(config: &Config, name: &str, agent: AgentChoice) {
+    apply_staged_agent_hooks_with(config, name, apply_hooks_args(agent));
+}
+
+/// [`apply_staged_agent_hooks`] with the `install-hooks --apply` arguments it
+/// refreshes with, so a test can point the refresh at the hooks bundle instead
+/// of relying on where its own executable sits.
+fn apply_staged_agent_hooks_with(config: &Config, name: &str, args: InstallHooksArgs) {
     let i18n = &config.i18n;
+    let agent = args.agent;
     if agent == AgentChoice::ClaudeCode
         && let Some(settings) = claude_user_level_install_absent()
     {
@@ -1158,10 +1260,9 @@ fn apply_staged_agent_hooks(config: &Config, name: &str, agent: AgentChoice) {
         }
         return;
     }
-    let args = apply_hooks_args(agent);
     let result = if agent == AgentChoice::ClaudeCode && !config.server_url_configured() {
         if let Some(url) = install_hooks::installed_claude_hook_url(&args, &config.data_dir) {
-            install_hooks::run_with_preserved_claude_hook_url(config, args, &url)
+            install_hooks::run_with_preserved_hook_url(config, args, None, &url)
         } else {
             println!(
                 "{}",
@@ -1169,6 +1270,23 @@ fn apply_staged_agent_hooks(config: &Config, name: &str, agent: AgentChoice) {
             );
             restage_claude_scripts(config)
         }
+    } else if !config.server_url_configured()
+        && let Some(url) = install_hooks::installed_hook_url(config, &args)
+    {
+        // Keep the endpoint the installed hooks bake, as for Claude Code
+        // above: with no configured server_url the regular refresh falls
+        // back to loopback and drops a remote connection (#2204, #2374).
+        println!(
+            "{}",
+            crate::localization::diagnostic(
+                i18n,
+                format!(
+                    "    ai-memory install-hooks --agent {name} --apply --server-url {}",
+                    super::render_shared::native_shell_quote(&url)
+                )
+            )
+        );
+        install_hooks::run_with_preserved_hook_url(config, args, None, &url)
     } else {
         println!(
             "{}",
@@ -1217,7 +1335,7 @@ fn claude_user_level_install_absent() -> Option<PathBuf> {
 }
 
 fn claude_user_level_install_absent_at(path: PathBuf) -> Option<PathBuf> {
-    let content = match fs::read_to_string(&path) {
+    let content = match super::apply_shared::read_config(&path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(path),
         Err(_) => return None,
@@ -1448,6 +1566,388 @@ mod tests {
         }
     }
 
+    /// #2374: a generated integration installed with an explicit remote
+    /// `--server-url` kept it until an upgrade refreshed it with no
+    /// `server_url` configured, which baked the loopback default instead.
+    /// The endpoint already in the file is kept, as Claude Code's hooks are.
+    #[test]
+    fn a_generated_integration_refresh_keeps_its_baked_remote_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let extension = temp.path().join("pi").join("ai-memory-pi.ts");
+        let install = Config {
+            data_dir: temp.path().join("data"),
+            server_url: "https://memory.example.invalid/team".into(),
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let mut args = apply_hooks_args(AgentChoice::Pi);
+        args.config_file = Some(extension.clone());
+        install_hooks::run(&install, args).unwrap();
+        let installed = fs::read_to_string(&extension).unwrap();
+        assert!(
+            installed.contains("https://memory.example.invalid/team"),
+            "{installed}"
+        );
+
+        let upgrade = Config {
+            data_dir: temp.path().join("data"),
+            ..Config::default()
+        };
+        assert!(!upgrade.server_url_configured());
+        refresh_generated_integration(&upgrade, AgentChoice::Pi, &extension).unwrap();
+
+        let refreshed = fs::read_to_string(&extension).unwrap();
+        assert!(
+            refreshed.contains("https://memory.example.invalid/team"),
+            "{refreshed}"
+        );
+        assert!(!refreshed.contains("127.0.0.1:49374"), "{refreshed}");
+
+        // The reader undoes exactly the escaping the renderers apply, including
+        // URLs that contain `.replace(`.
+        for url in [
+            r#"https://h.invalid/a"b\c"#,
+            "https://h.invalid/path.replace(x)/team",
+        ] {
+            let line = format!(
+                "  const SERVER = {}.replace(/\\/+$/, \"\");",
+                crate::commands::render_shared::ts_string_literal(url)
+            );
+            assert_eq!(
+                install_hooks::baked_generated_server_url(&line).as_deref(),
+                Some(url)
+            );
+        }
+        assert_eq!(
+            install_hooks::baked_generated_server_url("const OTHER = 1;"),
+            None
+        );
+    }
+
+    /// The staged-hook refresh `upgrade` runs, end to end on Codex, whose
+    /// hooks file follows the captured CODEX_HOME. With no configured
+    /// server_url it keeps the remote endpoint the installed hooks bake and
+    /// the hook token stored for it, instead of re-pointing them at loopback
+    /// with the local root bearer that `ai-memory init` minted.
+    #[test]
+    fn a_staged_codex_hook_refresh_keeps_its_installed_remote_server_and_token() {
+        let temp = tempfile::tempdir().unwrap();
+        let codex_home = temp.path().join("codex");
+        fs::create_dir_all(&codex_home).unwrap();
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "CODEX_HOME",
+            codex_home.to_str().unwrap(),
+        )]);
+        let remote = "https://memory.example.invalid/team";
+        let install = Config {
+            data_dir: temp.path().join("data"),
+            runtime_env: runtime_env.clone(),
+            ..Config::default()
+        };
+        let mut args = apply_hooks_args(AgentChoice::Codex);
+        args.server_url = Some(remote.into());
+        args.auth_token = Some("team-key-1".into());
+        args.hooks_dir = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../hooks"));
+        install_hooks::run(&install, args).unwrap();
+        let hooks = codex_home.join("hooks.json");
+        let token = crate::config::hook_auth_token_path_in(&install.data_dir);
+        assert!(fs::read_to_string(&hooks).unwrap().contains(remote));
+        assert_eq!(fs::read_to_string(&token).unwrap().trim(), "team-key-1");
+
+        let mut upgrade = Config {
+            data_dir: temp.path().join("data"),
+            runtime_env,
+            ..Config::default()
+        };
+        upgrade.auth.bearer_token = Some("local-root-bearer".into());
+        assert!(!upgrade.server_url_configured());
+        // Name the bundle: found from a test executable it is missing, and the
+        // refresh would skip the agent, leaving the file as installed.
+        let mut refresh = apply_hooks_args(AgentChoice::Codex);
+        refresh.hooks_dir = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../hooks"));
+        // An older executable in one command, written in the same form, shows
+        // the refresh re-rendered it rather than skipping the agent.
+        let mut installed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
+        let command = &mut installed["hooks"]["SessionStart"][0]["hooks"][0]["command"];
+        let (exe, rest) = command
+            .as_str()
+            .unwrap()
+            .split_once(" --data-dir ")
+            .unwrap();
+        let old = if exe.starts_with("& '") {
+            r"& 'C:\old\ai-memory.exe'"
+        } else if exe.starts_with('"') && !exe.starts_with("\"$HOME") {
+            r#""C:\old\ai-memory.exe""#
+        } else {
+            "/opt/old/ai-memory"
+        };
+        *command = serde_json::Value::String(format!("{old} --data-dir {rest}"));
+        fs::write(&hooks, serde_json::to_vec(&installed).unwrap()).unwrap();
+        apply_staged_agent_hooks_with(&upgrade, "codex", refresh);
+
+        let refreshed = fs::read_to_string(&hooks).unwrap();
+        assert!(
+            !refreshed.contains("old/ai-memory") && !refreshed.contains("old\\\\ai-memory"),
+            "{refreshed}"
+        );
+        assert!(refreshed.contains(remote), "{refreshed}");
+        assert!(!refreshed.contains("127.0.0.1:49374"), "{refreshed}");
+        assert_eq!(fs::read_to_string(&token).unwrap().trim(), "team-key-1");
+
+        // The recovered endpoint is only a fallback: a configured server_url
+        // is the operator's current choice and still drives the refresh. In
+        // the same test because both phases stage Codex's scripts, which in a
+        // container share one directory outside the temp data dir.
+        let configured = Config {
+            server_url: "https://configured.example.invalid".into(),
+            server_url_explicit: true,
+            ..upgrade
+        };
+        let mut refresh = apply_hooks_args(AgentChoice::Codex);
+        refresh.hooks_dir = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../hooks"));
+        apply_staged_agent_hooks_with(&configured, "codex", refresh);
+        let refreshed = fs::read_to_string(&hooks).unwrap();
+        assert!(
+            refreshed.contains("https://configured.example.invalid"),
+            "{refreshed}"
+        );
+        assert!(!refreshed.contains(remote), "{refreshed}");
+    }
+
+    #[test]
+    fn all_five_generated_integrations_preserve_their_baked_remote_server_on_refresh() {
+        let remote = "https://memory.example.invalid/team";
+        for agent in [
+            AgentChoice::OpenCode,
+            AgentChoice::OpenCode2,
+            AgentChoice::Omp,
+            AgentChoice::Pi,
+            AgentChoice::Openclaw,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let install = Config {
+                data_dir: temp.path().join("data"),
+                server_url: remote.into(),
+                server_url_explicit: true,
+                ..Config::default()
+            };
+            let mut args = apply_hooks_args(agent);
+            let target_file = match agent {
+                AgentChoice::OpenCode => temp.path().join("opencode").join("ai-memory.ts"),
+                AgentChoice::OpenCode2 => {
+                    temp.path().join("opencode2").join("ai-memory-opencode2.ts")
+                }
+                AgentChoice::Omp => temp.path().join("omp").join("ai-memory-omp.ts"),
+                AgentChoice::Pi => temp.path().join("pi").join("ai-memory-pi.ts"),
+                AgentChoice::Openclaw => {
+                    let dir = temp.path().join("openclaw");
+                    args.config_file = Some(dir.clone());
+                    dir.join(crate::commands::openclaw_plugin::ENTRYPOINT_TS)
+                }
+                _ => unreachable!(),
+            };
+            if agent != AgentChoice::Openclaw {
+                args.config_file = Some(target_file.clone());
+            }
+            if agent == AgentChoice::OpenCode {
+                install_hooks::run_with_opencode_dialect(
+                    &install,
+                    args,
+                    Some(ai_memory_workstream::OpenCodeDialect::V1),
+                )
+                .unwrap();
+            } else {
+                install_hooks::run(&install, args).unwrap();
+            }
+            let installed = fs::read_to_string(&target_file).unwrap();
+            assert!(
+                installed.contains(remote),
+                "{agent:?} did not bake {remote}: {installed}"
+            );
+
+            // Empty PATH keeps OpenCode on its V1 dialect without probing host binaries.
+            let upgrade = Config {
+                data_dir: temp.path().join("data"),
+                runtime_env: crate::config::RuntimeEnv::with_process_env_for_tests(&[("PATH", "")]),
+                ..Config::default()
+            };
+            assert!(!upgrade.server_url_configured());
+            refresh_generated_integration(&upgrade, agent, &target_file).unwrap();
+
+            let refreshed = fs::read_to_string(&target_file).unwrap();
+            assert!(
+                refreshed.contains(remote),
+                "{agent:?} lost {remote} on refresh: {refreshed}"
+            );
+            assert!(
+                !refreshed.contains("127.0.0.1:49374"),
+                "{agent:?} fell back to loopback on refresh: {refreshed}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_dialect_switch_carries_the_baked_remote_server_url() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        let plugins = temp.path().join("plugins");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&plugins).unwrap();
+        let opencode = bin.join("opencode");
+        fs::write(&opencode, "#!/bin/sh\nprintf 'opencode v2.0.23\\n'\n").unwrap();
+        fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let remote = "https://memory.example.invalid/opencode";
+        let install = Config {
+            data_dir: temp.path().join("data"),
+            server_url: remote.into(),
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let v1 = plugins.join("ai-memory.ts");
+        let mut args = apply_hooks_args(AgentChoice::OpenCode);
+        args.config_file = Some(v1.clone());
+        install_hooks::run_with_opencode_dialect(
+            &install,
+            args,
+            Some(ai_memory_workstream::OpenCodeDialect::V1),
+        )
+        .unwrap();
+        assert!(v1.is_file());
+
+        let upgrade = Config {
+            data_dir: temp.path().join("data"),
+            runtime_env: crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+                "PATH",
+                bin.to_str().unwrap(),
+            )]),
+            ..Config::default()
+        };
+        assert!(!upgrade.server_url_configured());
+        refresh_generated_integration(&upgrade, AgentChoice::OpenCode, &v1).unwrap();
+
+        let v2_path = plugins.join("ai-memory-opencode2.ts");
+        assert!(!v1.exists(), "v1 plugin should be replaced by v2");
+        let plugin = fs::read_to_string(&v2_path).unwrap();
+        assert!(plugin.contains("id: \"ai-memory-opencode2\""), "{plugin}");
+        assert!(plugin.contains(remote), "{plugin}");
+        assert!(!plugin.contains("127.0.0.1:49374"), "{plugin}");
+    }
+
+    #[test]
+    fn explicit_configured_server_url_overrides_baked_generated_url() {
+        let temp = tempfile::tempdir().unwrap();
+        let extension = temp.path().join("pi").join("ai-memory-pi.ts");
+        let install = Config {
+            data_dir: temp.path().join("data"),
+            server_url: "https://old.example.invalid/team".into(),
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let mut args = apply_hooks_args(AgentChoice::Pi);
+        args.config_file = Some(extension.clone());
+        install_hooks::run(&install, args).unwrap();
+
+        let upgrade = Config {
+            data_dir: temp.path().join("data"),
+            server_url: "https://new.example.invalid/team".into(),
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        assert!(upgrade.server_url_configured());
+        refresh_generated_integration(&upgrade, AgentChoice::Pi, &extension).unwrap();
+
+        let refreshed = fs::read_to_string(&extension).unwrap();
+        assert!(
+            refreshed.contains("https://new.example.invalid/team"),
+            "{refreshed}"
+        );
+        assert!(
+            !refreshed.contains("https://old.example.invalid/team"),
+            "{refreshed}"
+        );
+    }
+
+    #[test]
+    fn unrecoverable_baked_server_url_retains_existing_generated_integration() {
+        let temp = tempfile::tempdir().unwrap();
+        let extension = temp.path().join("pi").join("ai-memory-pi.ts");
+        fs::create_dir_all(extension.parent().unwrap()).unwrap();
+        let original = "// hand-edited generated integration without a recoverable SERVER line\nconst SERVER = process.env.AI_MEMORY_URL ?? 'https://custom.invalid';\n";
+        fs::write(&extension, original).unwrap();
+
+        let upgrade = Config {
+            data_dir: temp.path().join("data"),
+            ..Config::default()
+        };
+        assert!(!upgrade.server_url_configured());
+        let err = refresh_generated_integration(&upgrade, AgentChoice::Pi, &extension).unwrap_err();
+        assert!(
+            err.to_string().contains("could not recover the server URL"),
+            "{err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(&extension).unwrap(),
+            original,
+            "existing file must stay untouched instead of being overwritten with loopback"
+        );
+    }
+
+    #[test]
+    fn preserved_generated_url_does_not_import_local_bearer_token_or_base_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let extension = temp.path().join("pi").join("ai-memory-pi.ts");
+        let remote = "https://memory.example.invalid/team";
+
+        let install = Config {
+            data_dir: data_dir.clone(),
+            server_url: remote.into(),
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let mut args = apply_hooks_args(AgentChoice::Pi);
+        args.config_file = Some(extension.clone());
+        install_hooks::run(&install, args).unwrap();
+        crate::config::store_hook_auth_token(&data_dir, "remote-existing-token").unwrap();
+
+        let mut upgrade = Config {
+            data_dir: data_dir.clone(),
+            base_path: "/local-prefix".into(),
+            ..Config::default()
+        };
+        upgrade.auth.bearer_token = Some("unrelated-local-server-token".into());
+        assert!(!upgrade.server_url_configured());
+
+        refresh_generated_integration(&upgrade, AgentChoice::Pi, &extension).unwrap();
+
+        let refreshed = fs::read_to_string(&extension).unwrap();
+        assert!(
+            refreshed.contains(&format!(
+                "const SERVER = {}.replace(",
+                crate::commands::render_shared::ts_string_literal(remote)
+            )),
+            "baked URL must not be mutated with local base_path: {refreshed}"
+        );
+        assert!(
+            !refreshed.contains("/local-prefix"),
+            "local base_path leaked into preserved URL: {refreshed}"
+        );
+        assert!(
+            !refreshed.contains("unrelated-local-server-token"),
+            "local bearer token leaked into generated file: {refreshed}"
+        );
+        assert_eq!(
+            fs::read_to_string(crate::config::hook_auth_token_path_in(&data_dir)).unwrap(),
+            "remote-existing-token",
+            "local bearer token must not overwrite existing hook credentials"
+        );
+    }
+
     #[test]
     fn replacement_binary_refresh_receives_the_loaded_config_coordinates() {
         let exe = Path::new("/opt/ai memory/bin/ai-memory");
@@ -1475,6 +1975,25 @@ mod tests {
                 data.as_os_str(),
                 "upgrade-refresh-hooks".as_ref(),
             ]
+        );
+    }
+
+    /// #2762: the replacement process inherits the caller's environment
+    /// untouched. Which token it persists is decided once, by
+    /// `Config::for_persistent_wiring` in `refresh_after_replace`; clearing
+    /// `AI_MEMORY_AUTH_TOKEN` here would also drop it for an install whose only
+    /// credential it is, so a rotated env token would never reach the hooks.
+    #[test]
+    fn replacement_refresh_command_forwards_the_callers_auth_token() {
+        let exe = Path::new("/opt/ai-memory/bin/ai-memory");
+        let data = Path::new("/srv/memory-data");
+        let command = replacement_refresh_command(exe, data, None);
+
+        let overridden: Vec<_> = command.get_envs().map(|(key, _)| key.to_owned()).collect();
+        assert!(
+            overridden.is_empty(),
+            "the refresh command must not add, change or clear environment variables: \
+             {overridden:?}"
         );
     }
 
@@ -1639,8 +2158,14 @@ mod tests {
 
     #[test]
     fn homebrew_is_package_managed() {
-        let exe = Path::new("/opt/homebrew/bin/ai-memory");
-        assert!(package_managed_refusal(exe).is_some());
+        for exe in [
+            "/opt/homebrew/bin/ai-memory",
+            "/opt/homebrew/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+            "/usr/local/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+            "/srv/custom-homebrew/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+        ] {
+            assert!(package_managed_refusal(Path::new(exe)).is_some(), "{exe}");
+        }
     }
 
     #[test]
@@ -2138,6 +2663,61 @@ mod tests {
         let base = format!("http://{addr}/releases");
         let tag = resolve_tag(&fetcher, &base, None).await?;
         assert_eq!(tag, "v9.9.9");
+        Ok(())
+    }
+
+    #[test]
+    fn latest_tag_source_follows_the_configured_release_base() -> Result<()> {
+        let default = release_base_url(&Config::default());
+        let api = |repo: &str| {
+            LatestTagSource::GithubApi(format!(
+                "https://api.github.com/repos/{repo}/releases/latest"
+            ))
+        };
+        for (base, expected) in [
+            (default.as_str(), api("akitaonrails/ai-memory")),
+            (
+                "https://github.com/acme/ai-memory/releases",
+                api("acme/ai-memory"),
+            ),
+            (
+                "https://mirror.example/github.com/akitaonrails/ai-memory/releases",
+                LatestTagSource::Text(
+                    "https://mirror.example/github.com/akitaonrails/ai-memory/releases/latest/tag"
+                        .into(),
+                ),
+            ),
+            (
+                "http://127.0.0.1:9/releases",
+                LatestTagSource::Text("http://127.0.0.1:9/releases/latest/tag".into()),
+            ),
+        ] {
+            assert_eq!(latest_tag_source(base)?, expected, "{base}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_tag_refuses_a_github_base_that_names_no_releases_page() -> Result<()> {
+        let fetcher = ReqwestFetcher::new()?;
+        for base in [
+            "https://github.com/acme",
+            "https://github.com/acme/ai-memory",
+            "https://github.com/acme/ai-memory/tags",
+            "https://github.com/acme%2Fother/ai-memory/releases",
+            "https://github.com/acme/ai%3Fmemory/releases",
+            "https://github.com/acme/ai-memory/releases/latest",
+        ] {
+            let Err(error) = resolve_tag(&fetcher, base, None).await else {
+                bail!("{base} resolved a tag");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("https://github.com/<owner>/<repo>/releases"),
+                "{base}: {error}"
+            );
+        }
         Ok(())
     }
 

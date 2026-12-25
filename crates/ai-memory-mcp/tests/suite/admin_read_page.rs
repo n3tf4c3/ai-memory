@@ -16,6 +16,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
     let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -26,6 +27,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -92,6 +94,7 @@ async fn read_page_falls_back_to_db_when_file_missing() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -143,6 +146,7 @@ async fn read_page_serves_on_disk_page() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -193,6 +197,7 @@ async fn read_page_does_not_db_fallback_through_a_symlink() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -246,6 +251,7 @@ async fn read_page_does_not_fall_back_when_disk_frontmatter_is_malformed() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -329,6 +335,7 @@ async fn delete_page_reports_whether_the_page_existed() {
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -434,6 +441,7 @@ async fn read_page_marks_an_expired_page() {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -456,6 +464,7 @@ async fn read_page_marks_an_expired_page() {
             expires_at: Some(jiff::Timestamp::from_second(a_minute_ago).unwrap()),
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -481,5 +490,78 @@ async fn read_page_marks_an_expired_page() {
             expired.then_some(true),
             "{path}: {body}"
         );
+    }
+}
+
+/// #2889: `/admin/read-page` titles a page the way `memory_read_page` does.
+/// A blank frontmatter `title` (#599's page shape) reads back as the H1 from
+/// both the disk copy and the database fallback, not as `""`.
+#[tokio::test]
+async fn read_page_derives_a_blank_title_from_the_heading_on_both_branches() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default".to_string())
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch".to_string(), None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .upsert_page(NewPage {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/db-blank.md").unwrap(),
+            title: "Real Heading".to_string(),
+            body: "# Real Heading\n\nbody".to_string(),
+            tier: Tier::Semantic,
+            frontmatter_json: serde_json::json!({"title": ""}),
+            pinned: false,
+            links: Vec::new(),
+            author_id: None,
+            expires_at: None,
+            entities: Vec::new(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/disk-blank.md").unwrap(),
+            frontmatter: serde_json::json!({"title": ""}),
+            body: "# Real Heading\n\nbody".to_string(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+
+    for (path, served_from) in [
+        ("notes%2Fdb-blank.md", serde_json::json!("db-fallback")),
+        ("notes%2Fdisk-blank.md", serde_json::Value::Null),
+    ] {
+        let resp = get(
+            state.clone(),
+            &format!("/admin/read-page?workspace=default&project=scratch&path={path}"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let body = body_json(resp).await;
+        assert_eq!(body["served_from"], served_from, "{body}");
+        assert_eq!(body["title"], "Real Heading", "{body}");
     }
 }

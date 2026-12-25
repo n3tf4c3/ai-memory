@@ -132,6 +132,7 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | macOS | Supported |
 | Windows via WSL2 | Supported |
 | Native Windows | Experimental |
+| Android (Termux) | Experimental |
 | Claude Code | Supported |
 | Codex | Supported |
 | Command Code | Supported |
@@ -161,6 +162,8 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | IBM Bob | Supported |
 | Qwen Code | Supported |
 | Qoder | Supported |
+| MiniMax Code | Supported |
+| Junie CLI | Supported |
 | VS Code Copilot | MCP-only |
 | Zed | MCP-only |
 | DeepSeek Harness (DSH) | Hooks + MCP |
@@ -186,10 +189,10 @@ carries over from each tool and what you gain:
 |---|---|---|
 | **Mem0 / fact extractors** (LangMem) | Automatic per-turn capture | Memory compiles into readable **pages** you own and edit, not opaque fact rows; retrieval fuses FTS + entity + graph (+ local vectors) with no cloud API key |
 | **Zep / Graphiti** (temporal KG) | Temporal reasoning, typed relations | Bi-temporal-lite (`as_of`, version-filtered search) and typed edges without standing up a graph database, in one binary |
-| **mcp-memory-service** (fact rows, SQLite) | SQLite + local embeddings, hook capture, typed edges, honest numbers, and, on 2.4, per-tier decay curves, extractive compression, DBSCAN cold-cluster dedup, access reinforcement, and contradiction flagging | Human-editable markdown **pages** instead of fact-rows, cross-agent claim-once handoffs, and the same aging machinery done **zero-LLM by default, reversibly** (supersede-not-delete + `restore-page`), and **off by default** |
+| **mcp-memory-service** (fact rows, SQLite) | SQLite + local embeddings, hook capture, typed edges, honest numbers, per-tier decay curves, extractive compression, DBSCAN cold-cluster dedup, access reinforcement, and contradiction flagging | Human-editable markdown **pages** instead of fact-rows, cross-agent claim-once handoffs, and the same aging machinery done **zero-LLM by default, reversibly** (supersede-not-delete + `restore-page`), and **off by default** |
 | **basic-memory** (file-first markdown) | Markdown-on-disk as the source of truth | Automatic lifecycle capture and a derived FTS/entity/graph index on top, cross-agent handoffs, and multi-user sharing built in |
-| **Claude Code built-in memory** | "Remember my project" convenience, zero setup | Synced across machines and agents, searchable, team-capable, and captures tool lifecycle, unlike a per-laptop `MEMORY.md` |
-| **Hindsight / OpenViking** (LLM or VLM in the loop) | Living pages / document memory with a background consolidation loop, plus, on 2.4, belief-strength confidence plus an opt-in LLM "dream" rewrite of cold clusters | A self-contained binary that runs zero-LLM by default and keeps memory in markdown files that are the source of truth, not a mirror; claim-once handoffs; the dream/belief features are **opt-in, off by default, and never delete a source** (vs a mandatory LLM loop) |
+| **Claude Code built-in memory** | "Remember my project" convenience, zero setup | Synced across machines and agents, searchable, team-capable, and captures tool lifecycle, unlike a machine-local `MEMORY.md` index per repository |
+| **Hindsight / OpenViking** (LLM or VLM in the loop) | Living pages / document memory with a background consolidation loop, belief-strength confidence, and an opt-in LLM "dream" rewrite of cold clusters | A self-contained binary that runs zero-LLM by default and keeps memory in markdown files that are the source of truth, not a mirror; claim-once handoffs; the dream/belief features are **opt-in, off by default, and never delete a source** (vs a mandatory LLM loop) |
 | **Supermemory / LiquidLM** (hosted memory API) | A managed second brain with automatic ingestion | Git-versioned markdown you own, no required API spend, offline operation, and per-project team sharing; ai-memory remembers *this repo*, not a general vault |
 
 Across all of these, ai-memory gives you files you own (git-backed markdown),
@@ -269,7 +272,7 @@ sign in, with no console window, and restarts if it fails. Details and the
 other Windows setups (WSL2, Docker Desktop, a real Windows service) are in
 [`docs/windows.md`](docs/windows.md).
 
-With [Scoop](https://scoop.sh) (ai-memory 3.4.0 or later):
+With [Scoop](https://scoop.sh):
 
 ```powershell
 scoop bucket add akitaonrails https://github.com/akitaonrails/scoop-bucket
@@ -417,8 +420,8 @@ docker run -d --name ai-memory \
 
 # 3. Wire your agent CLI in two commands. The wrapper takes care of
 #    mounts and each client's config-path detection. Re-run with
-#    `--agent codex`, `--agent command-code`, `--agent devin`, `--agent opencode`, `--agent opencode2`, `--agent gemini-cli`,
-#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent omp`,
+#    `--agent codex`, `--agent command-code`, `--agent devin`, `--agent opencode`, `--agent gemini-cli`,
+#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent mcode`, `--agent junie`, `--agent omp`,
 #    `--agent oh-my-pi`, `--client cursor`,
 #    `--client gemini-cli`, `--client grok`, `--client kiro-cli`,
 #    `--client cline`, `--client freebuff`, etc.
@@ -467,7 +470,7 @@ remote servers, is [`docs/install.md`](docs/install.md).
 
 Two agents in the same project at once, or teammates on one server, work
 out of the box: the "current project" pointer is isolated per caller
-by default (v1.39+). See [`docs/auto-scope.md`](docs/auto-scope.md) for the
+by default. See [`docs/auto-scope.md`](docs/auto-scope.md) for the
 optional session-aware Claude Code bridge and the details.
 
 **If in doubt, start your harness with `ai-memory run`.** It is the preferred
@@ -484,6 +487,8 @@ Pass `--require-server` to fail closed instead.
 ```bash
 ai-memory run claude
 ai-memory run codex --yolo   # same workstream + local Claude history dossier
+ai-memory run gemini         # Gemini CLI managed workstream + read-only transcript import
+ai-memory run qwen           # Qwen Code managed workstream + read-only transcript import
 ai-memory run --profile work claude  # reusable config.toml env/account preset
 ai-memory continue           # resume the newest managed checkout
 # after a dead launcher left its lease behind (same operator only)
@@ -521,11 +526,6 @@ tool results with `memory_read_session_observations`. The same session is
 listed first in `memory_briefing`'s `recent_sessions`, and `memory_handoff_list`
 names it as `newer_unended_session`.
 
-If that variable is absent on a real same-machine switch, run
-`type -a ai-memory` and `ai-memory --version` in the launching shell. This path
-requires the 3.1.0 or newer host client; a stale Cargo or package-manager binary
-earlier in `PATH` can shadow an updated wrapper.
-
 In `resume`, type to search, use Up/Down to select a workstream, and Left/Right
 to choose its harness. Enter launches the selection; Escape clears a search,
 then cancels when the search is empty (Ctrl-C always cancels).
@@ -556,8 +556,9 @@ This flake ships a NixOS module (`nixosModules.default`) with a
 (`nologin`, no linger) plus a hardened systemd sandbox
 (`ProtectSystem = "strict"`, empty capability sets,
 `MemoryDenyWriteExecute`, `RestrictAddressFamilies`, and the rest; see
-[`nix/systemd-sandbox.nix`](nix/systemd-sandbox.nix)). Packaged FHS units
-under `packaging/systemd/` keep their existing lighter hardening.
+[`nix/systemd-sandbox.nix`](nix/systemd-sandbox.nix)). The packaged FHS
+system unit under `packaging/systemd/` carries the same sandbox; the user
+unit keeps the lighter set because a user manager cannot drop capabilities.
 The flake exports packages for `x86_64-linux`, `aarch64-linux`, and
 `aarch64-darwin`. Intel macOS remains supported by the release tarball and
 Homebrew, but not by the pinned Nixpkgs revision.
@@ -596,13 +597,16 @@ Declarative non-secret config lives in `services.ai-memory.settings` (a
 small typed set for common keys, plus `freeformType` for the rest of
 `config.toml`). The module renders a generated TOML file and passes
 `--config`. Top-level `bind`, `port`, and `enableWeb` win over duplicate
-settings keys. Anything in `settings` (including `llm_headers`) lands in a
+settings keys. Anything in `settings` (including `llm_headers` and per-profile
+`headers` under `[[llm_fallbacks]]` or `[llm.<task>]`) lands in a
 world-readable Nix store path, so do not put API keys there.
 
 Secrets such as `AI_MEMORY_AUTH_TOKEN` never go in `settings` or the
-world-readable Nix store. This includes `llm_headers`, which can carry API
-credentials; set `AI_MEMORY_LLM_HEADERS` in `ageSecret`, `sopsSecret`, or
-`environmentFile` instead. These three secret sources are mutually exclusive.
+world-readable Nix store. The module rejects `llm_headers` as well as
+per-profile `headers` under `[[llm_fallbacks]]`, `[llm.<task>]`, and
+`[[llm.<task>.fallbacks]]` because they can carry API credentials; set
+`AI_MEMORY_LLM_HEADERS` in `ageSecret`, `sopsSecret`, or `environmentFile`
+instead. These three secret sources are mutually exclusive.
 Non-loopback binds require one; loopback may omit them and tolerates a missing
 environment file (systemd `EnvironmentFile=-…`). Put TLS in front of a LAN/WAN
 bind; see [`docs/https-via-proxy.md`](docs/https-via-proxy.md).
@@ -633,28 +637,36 @@ readable wiki pages; the next session starts with a handoff.
 - Narrow a large wiki before ranking with `memory_query` filters such as
   `path_prefix: "procedures/"`, `tag: "rust"`, `kind: "decision"`, or
   `tier: "procedural"`.
-- Inspect content-free per-workload LLM call, outcome, latency, and usage
-  telemetry with `ai-memory status --json`; it diagnoses the configured
-  provider but does not route different workloads to different models.
+- List the newest pages in one family with `memory_recent` and a literal
+  `path_prefix`, such as `decisions/`.
 - Ask "catch me up" for a prose digest of recent project activity, or run
   `ai-memory recent` (`--global` for every project) to list the newest pages.
-- Search Chinese, Japanese and Korean text without spaces: zero-LLM search
-  matches unspaced Han, Kana and Hangul substrings.
+- Search Chinese, Japanese, Korean, and Arabic text with zero-LLM normalization:
+  unspaced Han, Kana and Hangul substrings, plus Arabic diacritic/letter-variant
+  folding and Arabic-Indic numerals.
+- Trim MCP tool context across any client with the 12-tool `core` profile
+  (`/mcp?profile=core` via `ai-memory install-mcp --tool-profile core`, or
+  server-wide `ai-memory serve --mcp-tool-profile core`), and in Pi with
+  `pi_direct_tools` (keep a chosen list of tools `direct` and defer the rest
+  behind Pi's `tool_search`), `pi_tool_exposure = "codemode"`, or
+  `pi_tool_overrides` to customize tool descriptions and parameter schemas.
 - Run `ai-memory bootstrap` once when adopting an existing project with
   months of history.
 - Start the server with `--enable-web` for a read-only browser view of
-  the wiki, a link graph at `/web/graph`, a root/operator managed-workstream
+  the wiki with [Mermaid diagrams](docs/features.md#mermaid-diagrams-in-wiki-pages),
+  a link graph at `/web/graph`, a root/operator managed-workstream
   overview at `/web/workstreams`,
   and a JSON API under `/api/v1`. On a server with a bearer token
   and no user accounts (every fresh install), the browser asks for a username
   and password: any username, and the contents of
   `<data_dir>/auth-tokens/default` as the password.
-- Investigate Claude Code and Codex response-token usage in the project
+- Investigate Claude Code, Codex, OpenCode 2 (`_ai_memory_usage_calls`), and
+  Antigravity CLI (`statusLine` observer) response-token usage in the project
   dashboard, and pick a Light, Dark or System theme. See
   [Investigate token usage](docs/usage.md#investigate-token-usage-in-the-dashboard)
   for capture coverage, cache accounting and the investigation flags. You can
   drill down from a project to an agent, its sessions and individual responses.
-  The updated Pi extension reports session totals only, not response-ledger rows.
+  The Pi extension reports session totals only, not response-ledger rows.
   The web [agent inbox](docs/agent-messaging.md#in-the-web-ui) lets an operator
   queue requests for registered agents and read the received and sent history.
   Token filters run on the full authorized ledger, with native turn and tool
@@ -665,6 +677,10 @@ readable wiki pages; the next session starts with a handoff.
   `ai-memory backup-agents -o agent-assets.tar.gz`; inspect a restore with
   `ai-memory restore-agents -i agent-assets.tar.gz`, then add `--apply` only
   after reviewing the active skills, plugins, instructions, and destinations.
+  Set `GEMINI_CLI_HOME` when backing up or restoring a relocated Gemini CLI
+  profile so each command uses that home for global settings and skills.
+  `GROK_HOME` and `KIRO_HOME` do the same for Grok's global `config.toml` and
+  skills and for Kiro CLI's `settings/mcp.json` and agent configs.
 
 Search modes, entities, feedback, briefings, and the web API are covered in [`docs/usage.md`](docs/usage.md) and
 [`docs/use-cases.md`](docs/use-cases.md).
@@ -672,7 +688,7 @@ Search modes, entities, feedback, briefings, and the web API are covered in [`do
 ### Interface language
 
 Use `ai-memory --language pt-BR status` or set `AI_MEMORY_LANGUAGE=pt-BR`
-for Brazilian Portuguese. The web interface follows the browser's language
+for Brazilian Portuguese, and `es-AR` for Argentine Spanish. The web interface follows the browser's language
 and offers an independent language selector. See [interface languages](docs/localization.md)
 for configuration, translation boundaries and contributor instructions.
 
@@ -681,7 +697,11 @@ for configuration, translation boundaries and contributor instructions.
 Run the server somewhere reachable, such as a homelab box or a LAN host, and
 point every machine and every teammate at it. Knowledge is shared per
 project; personal handoffs stay personal; every write is attributed and
-audited. Multi-user auth (passwords, API credentials) is built in.
+audited. Multi-user auth (passwords, API credentials), per-project grants, and
+workspace-wide grants (`ai-memory user grant --all-projects`, keeping other
+operators' private profiles isolated) are built in. Server-wide session-start
+delivery defaults (`[handoff]` / `[recovery]` `deliver_on_session_start`) can
+be set in `config.toml` and overridden per repository in `.ai-memory.toml`.
 
 Start with [`docs/users.md`](docs/users.md) for accounts and ownership,
 and [`docs/deploy.md`](docs/deploy.md) for the server itself. It includes
@@ -706,8 +726,15 @@ quick-start) runs without auth until `ai-memory auth enable`, and
 token for the LAN, per-user accounts, OIDC device auth for hooks, TLS via
 a reverse proxy. Capture is sanitized at a typed privacy boundary before
 anything is stored, and per-repository `[capture]` rules can exclude
-paths or invert to allowlist mode. A repository can also route its capture
-to a different server than the one the hooks were installed against.
+paths or invert to allowlist mode. Observations and compiled pages carry an
+immutable origin trust class (`operator_authored`, `tool_result`,
+`model_generated`) preserved monotonically across MCP overwrites, recreations,
+and checkpoint restores without escalating untrusted provenance, `[retrieval]
+tool_result_weight = 0.85` demotes `tool_result` pages during fusion by default,
+and consolidation and auto-improve refuse to emit standing `_rules/` supported
+solely by uncorroborated `tool_result` data. A repository
+can also route its capture to a different server than the one the hooks were
+installed against.
 Human login beyond loopback requires an HTTPS posture by default. Operators
 who explicitly accept plaintext passwords, cookies, credentials, and memory
 traffic on a private LAN can opt in with `serve --allow-insecure-human-auth`;
@@ -720,16 +747,29 @@ identity/SSO, and offline-install questions specifically, see
 [`DATA_HANDLING.md`](DATA_HANDLING.md), [`docs/sso.md`](docs/sso.md), and
 [`docs/airgapped-install.md`](docs/airgapped-install.md).
 
+### Code signing policy
+
+Releases are not code signed yet. The plan for Windows, who approves a signed
+release, and the privacy policy are in
+[`docs/code-signing-policy.md`](docs/code-signing-policy.md).
+
 ## LLM providers
 
 Optional. Everything works with zero LLM calls; adding a provider
 upgrades session summaries and enables semantic search. Anthropic,
 OpenAI (including OAuth), Codex CLI credential reuse, GitHub Copilot, Gemini
-(through AI Studio or Vertex AI), OpenCode (Go and Zen), the Cursor Agent CLI (`cursor`), and
-any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM) are supported
-for consolidation; OpenAI, Voyage, Gemini, and keyless OpenAI-compatible
-endpoints for embeddings. Configuration lives in
-[`docs/llm-providers.md`](docs/llm-providers.md).
+(through AI Studio or Vertex AI), Amazon Bedrock, OpenCode (Go and Zen), the Cursor Agent CLI (`cursor`), and
+any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, with optional rotating
+`llm_api_key_file`) are supported for consolidation; local in-process
+(`all-MiniLM-L6-v2` default, or checksum-pinned `multilingual-e5-small` or `bge-small-en-v1.5`),
+OpenAI, Voyage, Gemini, and keyless OpenAI-compatible endpoints for embeddings;
+and optional post-fusion reranking via zero-API local cross-encoder
+(`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, the native OpenAI
+Decisions Choice backend (`reranker = "decisions-choice"`, optionally through an
+explicit gateway), Google's Gemini Decisions API (`reranker = "gemini-decisions"`,
+direct `gemini-decision-1` or an explicit gateway), or any Cohere-style `/rerank`
+endpoint (`reranker = "rerank-api"`). Configuration lives
+in [`docs/llm-providers.md`](docs/llm-providers.md).
 
 For optional synthesized query answers, operators can set
 `[query_answer] max_context_tokens` to limit admitted evidence while retaining
@@ -747,7 +787,7 @@ One Rust binary runs an MCP/HTTP server and owns one data directory:
 ├── wiki/    # markdown source of truth, git-versioned
 ├── raw/     # immutable sanitized managed-workstream transcript segments
 ├── db/      # SQLite indexes, including FTS5, entities, and embeddings
-├── models/  # reserved for local embedding models
+├── models/  # cached local embedding models (all-MiniLM-L6-v2, multilingual-e5-small, bge-small-en-v1.5) and hs-rerank-1 when reranker = "local"
 └── logs/    # rolling tracing output
 ```
 
@@ -778,6 +818,7 @@ diagram, crate breakdown, schema notes, and invariants.
 | [`docs/auto-scope.md`](docs/auto-scope.md) | `[auto_scope]` modes for shared servers: the default `per_actor` isolation, session-aware `per_session` isolation, and the pre-v1.39 `single` slot. |
 | [`docs/macos.md`](docs/macos.md) | macOS install paths: menu bar app, native release tarball, source build, Docker wrapper, launchd, and current limitations. |
 | [`docs/windows.md`](docs/windows.md) | Windows install modes: full WSL2, native Windows with Docker Desktop, prebuilt native release zip, native source builds, and caveats. |
+| [`docs/code-signing-policy.md`](docs/code-signing-policy.md) | Code signing policy: current status (unsigned), roles, privacy policy, system changes and uninstall. |
 | [`docs/mcp-install.md`](docs/mcp-install.md) | Per-client MCP and lifecycle notes, handoff-injection limits, and community bridge guidance. |
 | [`docs/programmatic-memory.md`](docs/programmatic-memory.md) | Use ai-memory from any tool: MCP write/query/handoff calls, scope rules and incremental reads. |
 | [`docs/deploy.md`](docs/deploy.md) | Homelab deploy: bin/deploy, bearer-token auth, pointers to the TLS guide. |
@@ -791,13 +832,13 @@ diagram, crate breakdown, schema notes, and invariants.
 | [`docs/security.md`](docs/security.md) | The full security model. |
 | [`docs/support-matrix.md`](docs/support-matrix.md) | The full agent/platform matrix with notes. |
 | [`docs/use-cases.md`](docs/use-cases.md) | Scenario walkthroughs. |
-| [`DATA_HANDLING.md`](DATA_HANDLING.md) | **Data-flow reference for security/legal review.** What's stored, what's local-only, the two opt-in external paths, and how deletion/retention work. |
+| [`DATA_HANDLING.md`](DATA_HANDLING.md) | **Data-flow reference for security/legal review.** What's stored, what's local-only, the opt-in external paths, and how deletion/retention work. |
 | [`docs/sso.md`](docs/sso.md) | Enterprise identity: the OIDC device-auth flow, its scope, and how to front the server with an OIDC-aware gateway. |
 | [`docs/airgapped-install.md`](docs/airgapped-install.md) | Offline/air-gapped install: self-contained build, checksum-verified release binaries, and offline local embedding models. |
 | [`docs/upgrading-to-3.0.md`](docs/upgrading-to-3.0.md) | Upgrading a 2.x install to 3.0: what changed, the removed token commands and their replacements, upgrade steps, and rollback. |
 | [`docs/MIGRATION-2.0.md`](docs/MIGRATION-2.0.md) | Upgrading an existing store to 2.0: the backup-gated automatic migration and how to restore. |
 | [`docs/benchmarks/`](docs/benchmarks/README.md) | Published retrieval-quality numbers with provenance, reproducible from the in-repo harness. |
-| [`docs/okf.md`](docs/okf.md) | The wiki is natively an Open Knowledge Format (OKF v0.2) bundle; design and field mapping. |
+| [`docs/okf.md`](docs/okf.md) | The wiki is natively an Open Knowledge Format (OKF v0.3) bundle; design and field mapping. |
 
 ### For contributors
 
@@ -806,7 +847,7 @@ diagram, crate breakdown, schema notes, and invariants.
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Operational summary: data flow, crate layout, cross-cutting invariants, schema. |
 | [`docs/design-decisions.md`](docs/design-decisions.md) | The full v1 spec. |
 | [`docs/managed-harness-contributions.md`](docs/managed-harness-contributions.md) | Protocol and acceptance bar for adding managed resume, transcript import, and startup context delivery to another harness. |
-| [`docs/companion-crates.md`](docs/companion-crates.md) | Optional companion projects: the [importer](companions/ai-memory-importer), [external lifecycle relay](companions/ai-memory-relay), [team-wiki sync](companions/ai-memory-wikisync), the [TypeScript client SDK](companions/ai-memory-ts) and the [desktop installer](companions/ai-memory-desktop) (unsigned preview). |
+| [`docs/companion-crates.md`](docs/companion-crates.md) | Optional companion projects: the [capture-privacy client](companions/ai-memory-client), [importer](companions/ai-memory-importer), [external lifecycle relay](companions/ai-memory-relay), [team-wiki sync](companions/ai-memory-wikisync), [macOS menu bar app](companions/ai-memory-macos), [TypeScript client SDK](companions/ai-memory-ts), and [desktop installer](companions/ai-memory-desktop) (unsigned preview). |
 | [`docs/external-lifecycle.md`](docs/external-lifecycle.md) | External lifecycle producers: per-execution native capture suppression, preserved handoffs, batch ingestion and stable retry identity. |
 | [`docs/auto-improvement-loop.md`](docs/auto-improvement-loop.md) | Auto-improvement design notes: scheduled review, auto-approval default, manual review opt-in, pending proposal storage, and curator work. |
 

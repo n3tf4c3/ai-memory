@@ -19,7 +19,9 @@ const LINT_SYSTEM_PROMPT: &str = include_str!("../prompts/lint_system.md");
 
 use crate::EmbeddingCoord;
 use crate::cold_cluster::cosine_distance;
-use ai_memory_core::{PageId, PagePath, ProjectId, Tier, WorkspaceId};
+use crate::consolidator::title_collision_key;
+use crate::source_files::{CodeStaleDrift, CodeStaleStatus, inspect_source_files_in_repo};
+use ai_memory_core::{PagePath, ProjectId, Tier, WorkspaceId};
 use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmOperationId, LlmProvider, LlmWorkload, Role,
     complete_structured_with_operation_id,
@@ -41,7 +43,7 @@ fn default_lint_severity() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LintFinding {
     /// Discriminator: `contradiction` | `similarity_candidate` | `stale` |
-    /// `duplicate` | `empty` | `other`.
+    /// `duplicate` | `empty` | `ungrounded` | `code_stale` | `other`.
     pub kind: String,
     /// `info` | `warning`. Defaults to `"warning"` so older prompts that
     /// omit the field don't hard-fail deserialization.
@@ -173,6 +175,14 @@ pub struct LintOptions {
     /// pass is on (#2021): both write the same `_lint/report.md`, and a
     /// daily rule-only run must not erase a weekly contradiction pass.
     pub keep_llm_findings: bool,
+    /// Optional local git checkout root for zero-LLM `source_files` drift
+    /// inspection (`code_stale`). Server-side handlers leave this `None` and
+    /// accept client-computed `client_code_stale` instead.
+    pub repo_root: Option<std::path::PathBuf>,
+    /// Client-computed `source_files` drift submitted over `POST /admin/lint`.
+    /// Cross-checked against `(workspace_id, project_id)`'s live `source_files`
+    /// in SQLite before any finding is emitted.
+    pub client_code_stale: Vec<CodeStaleDrift>,
 }
 
 impl Default for LintOptions {
@@ -185,6 +195,8 @@ impl Default for LintOptions {
             contradiction_band_min: DEFAULT_CONTRADICTION_SIM_LOW,
             contradiction_band_max: DEFAULT_CONTRADICTION_SIM_HIGH,
             keep_llm_findings: false,
+            repo_root: None,
+            client_code_stale: Vec::new(),
         }
     }
 }
@@ -218,12 +230,101 @@ pub async fn run_lint(
         contradiction_band_min,
         contradiction_band_max,
         keep_llm_findings,
+        repo_root,
+        client_code_stale,
     } = options;
     let candidates = reader.decay_candidates(workspace_id, project_id).await?;
     let mut findings = rule_based_findings(
         &candidates,
         stale_days_for(decay.lambda_for(Tier::Episodic)),
     );
+
+    // Compiled pages whose recorded `page_sources` observations have all been
+    // pruned or purged (`ungrounded`): advisory (`info`) because compiled pages
+    // intentionally outlive observation retention, while pre-V112 and manual
+    // pages carry zero `page_sources` rows and are never flagged.
+    for ungrounded in reader.ungrounded_pages(workspace_id, project_id).await? {
+        let noun = if ungrounded.pruned_source_count == 1 {
+            "source observation"
+        } else {
+            "source observations"
+        };
+        findings.push(LintFinding {
+            kind: "ungrounded".into(),
+            severity: "info".into(),
+            message: format!(
+                "Page {} ({:?}) was compiled from {} {}, all of which have since \
+                 been pruned or purged; verify its claims against current sessions \
+                 or code",
+                ungrounded.path, ungrounded.title, ungrounded.pruned_source_count, noun,
+            ),
+            pages: vec![ungrounded.path],
+            detail: None,
+        });
+    }
+
+    // Zero-LLM `source_files` drift (`code_stale`): either computed locally from
+    // `repo_root` or supplied by a thin CLI client (`client_code_stale`) and
+    // cross-checked against `(workspace_id, project_id)`'s live `source_files`.
+    if repo_root.is_some() || !client_code_stale.is_empty() {
+        let tracked_pages = reader
+            .pages_with_source_files(workspace_id, project_id, None)
+            .await?;
+        let mut drifts = Vec::new();
+        if let Some(root) = repo_root.as_deref() {
+            drifts.extend(inspect_source_files_in_repo(root, &tracked_pages));
+        }
+        if !client_code_stale.is_empty() {
+            let valid_sources: std::collections::HashSet<(&str, &str, &str)> = tracked_pages
+                .iter()
+                .flat_map(|page| {
+                    page.source_files
+                        .iter()
+                        .map(move |sf| (page.path.as_str(), sf.path.as_str(), sf.commit.as_str()))
+                })
+                .collect();
+            for item in client_code_stale {
+                let normalized_commit = item.recorded_commit.trim().to_ascii_lowercase();
+                let source_file = item.source_file.trim();
+                let page_path = item.page_path.trim();
+                if valid_sources.contains(&(page_path, source_file, normalized_commit.as_str())) {
+                    drifts.push(CodeStaleDrift {
+                        page_path: page_path.to_owned(),
+                        source_file: source_file.to_owned(),
+                        recorded_commit: normalized_commit,
+                        status: item.status,
+                    });
+                }
+            }
+        }
+        drifts.sort();
+        drifts.dedup_by(|a, b| {
+            a.page_path == b.page_path
+                && a.source_file == b.source_file
+                && a.recorded_commit == b.recorded_commit
+        });
+        for drift in drifts {
+            let message = match drift.status {
+                CodeStaleStatus::Missing => format!(
+                    "Page {} references source file `{}` (at commit {}), which is \
+                     missing from the repository; update or supersede the page",
+                    drift.page_path, drift.source_file, drift.recorded_commit,
+                ),
+                CodeStaleStatus::Modified => format!(
+                    "Page {} references source file `{}` at commit {}, which has been \
+                     modified since that commit; re-verify the page against current code",
+                    drift.page_path, drift.source_file, drift.recorded_commit,
+                ),
+            };
+            findings.push(LintFinding {
+                kind: "code_stale".into(),
+                severity: "warning".into(),
+                message,
+                pages: vec![drift.page_path],
+                detail: None,
+            });
+        }
+    }
 
     // Dangling cross-project links: a `[[project:path]]` dependency that does
     // not resolve. A broken inter-project edge is high-signal — surface it
@@ -461,21 +562,13 @@ fn rule_based_findings(candidates: &[DecayCandidate], stale_days: f64) -> Vec<Li
                 detail: None,
             });
         }
-        // Duplicate-title tracking: peek the frontmatter for a `title` field.
-        // An empty/blank title is not a meaningful shared title — several
-        // pages carrying `title: ""` (e.g. auto-improve pages whose stored
-        // frontmatter title was never filled) must not all collapse into one
-        // bogus `Multiple pages share title ""` finding (#599). Real titles
-        // still dedupe as before.
-        if let Some(fm) = frontmatter.as_ref()
-            && let Some(t) = fm.get("title").and_then(serde_json::Value::as_str)
-            && !t.trim().is_empty()
-        {
-            // Case-insensitive with whitespace collapsed: the key the
-            // consolidator's `title_collision_key` and the curator group by.
-            let key = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Use the title shown in page listings, including H1-derived titles
+        // that the wiki does not store in frontmatter. Skip blank legacy
+        // titles so they do not collapse into one bogus finding (#599).
+        let title = title_collision_key(&c.title);
+        if !title.is_empty() {
             titles
-                .entry(key.to_lowercase())
+                .entry(title)
                 .or_default()
                 .push(c.path.as_str().to_string());
         }
@@ -504,16 +597,22 @@ fn rule_based_findings(candidates: &[DecayCandidate], stale_days: f64) -> Vec<Li
         }
     }
 
-    for (title, paths) in titles {
-        if paths.len() > 1 {
-            out.push(LintFinding {
-                kind: "duplicate".into(),
-                severity: "warning".into(),
-                message: format!("Multiple pages share title {title:?}"),
-                pages: paths,
-                detail: None,
-            });
-        }
+    // Report revisions and the briefing's warning-page sample both depend
+    // on the order of these findings.
+    let mut duplicates: Vec<_> = titles
+        .into_iter()
+        .filter(|(_, paths)| paths.len() > 1)
+        .collect();
+    duplicates.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (title, mut paths) in duplicates {
+        paths.sort_unstable();
+        out.push(LintFinding {
+            kind: "duplicate".into(),
+            severity: "warning".into(),
+            message: format!("Multiple pages share title {title:?}"),
+            pages: paths,
+            detail: None,
+        });
     }
 
     out
@@ -648,36 +747,32 @@ async fn detected_contradiction_pass(
         return Ok(Vec::new());
     }
 
-    let by_id: std::collections::HashMap<PageId, &DecayCandidate> =
-        eligible.iter().map(|c| (c.id, *c)).collect();
-
-    // One bounded embeddings load (invariant #2). Mismatched-triple rows are
-    // skipped inside the store; a missing embedder yields no rows.
-    let embeddings = reader
-        .load_embeddings(
+    // Select the cold IDs in SQL so unrelated vectors are never decoded.
+    let mut embeddings = reader
+        .embedding_vectors_for_pages(
             workspace_id,
             project_id,
+            eligible.iter().map(|c| c.id).collect(),
             coord.provider.clone(),
             coord.model.clone(),
             coord.dim,
         )
         .await?;
 
-    let mut pages: Vec<BandCandidate> = Vec::new();
-    for e in &embeddings {
-        if let Some(c) = by_id.get(&e.id) {
-            pages.push(BandCandidate {
+    let mut pages: Vec<BandCandidate> = eligible
+        .into_iter()
+        .filter_map(|c| {
+            embeddings.remove(&c.id).map(|vector| BandCandidate {
                 path: c.path.as_str().to_string(),
-                vector: e.vector.clone(),
-            });
-        }
-    }
+                vector,
+            })
+        })
+        .collect();
     // No stored vectors for the cold set ⇒ clean no-op.
     if pages.len() < 2 {
         return Ok(Vec::new());
     }
-    // Deterministic input order regardless of the DB row order load_embeddings
-    // returned, so findings and the cap are reproducible.
+    // Visit pairs in path order so findings and the cap are reproducible.
     pages.sort_by(|a, b| a.path.cmp(&b.path));
 
     Ok(detected_contradiction_findings(
@@ -720,7 +815,8 @@ async fn contradiction_pass(
     );
     for c in &subset {
         let preview = wiki
-            .read_page(workspace_id, project_id, &c.path)
+            .read_page_async(workspace_id, project_id, &c.path)
+            .await
             .map(|md| md.body.chars().take(400).collect::<String>())
             .unwrap_or_else(|_| "(unable to read)".into());
         prompt.push_str(&format!("## `{}`\n\n{}\n\n---\n\n", c.path, preview));
@@ -903,7 +999,7 @@ async fn write_report_page(
     llm_pass: Option<&LlmPass>,
 ) -> Result<(), LintError> {
     let date = Timestamp::now()
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%d")
         .to_string();
     // One stable path per project: each run supersedes the previous
@@ -928,9 +1024,40 @@ async fn write_report_page(
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     })
     .await?;
     Ok(())
+}
+
+/// Finding text quotes feedback reasons and LLM output, which may carry
+/// `[[...]]` or `[label](path)`. Escaped, the report shows the same text but
+/// is not indexed as linking to those targets, so the next run does not flag
+/// the report itself as a broken link.
+fn escape_link_syntax(text: &str) -> String {
+    text.replace('\\', r"\\")
+        .replace('[', r"\[")
+        .replace(']', r"\]")
+}
+
+/// `text` as an inline code span whose backtick fence is longer than any
+/// backtick run inside it, so an LLM-emitted page string cannot close the
+/// span early and put a link outside it (CommonMark 6.1). Code spans are not
+/// indexed as links.
+fn code_span(text: &str) -> String {
+    // The link extractor reads line by line, so a line break would leave the
+    // rest of the value outside the span.
+    let text = text.replace(['\r', '\n'], " ");
+    let text = text.as_str();
+    let longest_run = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run + 1);
+    // A span that starts or ends with a backtick needs a space inside the
+    // fence; CommonMark strips one such space from each side.
+    if text.starts_with('`') || text.ends_with('`') {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    }
 }
 
 fn render_markdown(report: &LintReport, llm_checked_at: Option<&str>) -> String {
@@ -945,15 +1072,20 @@ fn render_markdown(report: &LintReport, llm_checked_at: Option<&str>) -> String 
         buf.push_str(&format!("LLM contradiction pass: {at}.\n\n"));
     }
     for (i, f) in report.findings.iter().enumerate() {
-        buf.push_str(&format!("## {} — {} ({})\n\n", i + 1, f.kind, f.severity));
-        buf.push_str(&format!("{}\n\n", f.message));
+        buf.push_str(&format!(
+            "## {} — {} ({})\n\n",
+            i + 1,
+            escape_link_syntax(&f.kind),
+            escape_link_syntax(&f.severity)
+        ));
+        buf.push_str(&format!("{}\n\n", escape_link_syntax(&f.message)));
         if let Some(detail) = &f.detail {
-            buf.push_str(&format!("{detail}\n\n"));
+            buf.push_str(&format!("{}\n\n", escape_link_syntax(detail)));
         }
         if !f.pages.is_empty() {
             buf.push_str("Pages:\n");
             for p in &f.pages {
-                buf.push_str(&format!("- `{p}`\n"));
+                buf.push_str(&format!("- {}\n", code_span(p)));
             }
             buf.push('\n');
         }
@@ -964,6 +1096,47 @@ fn render_markdown(report: &LintReport, llm_checked_at: Option<&str>) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2886: every field the report echoes can come from an LLM reply or a
+    /// feedback reason. None of it may index as a link from the report, in
+    /// any form the link extractor parses, or the next run flags the report.
+    #[test]
+    fn rendered_report_indexes_no_link_from_echoed_finding_text() {
+        let hostile = "see [[other:a.md]], ![[b.md]], [[c.md|label]], [x](d.md), \
+                       [y](<e f.md> \"t\"), \\[[g.md]] and \\\\[z](h.md)";
+        let report = LintReport {
+            findings: vec![LintFinding {
+                kind: "[[kind.md]]".into(),
+                severity: "[s](sev.md)".into(),
+                message: hostile.into(),
+                pages: vec![
+                    "notes/real.md".into(),
+                    "a` [[p1.md]] `b".into(),
+                    "``x`` [q](p2.md)".into(),
+                    "line\n[[p3.md]]".into(),
+                ],
+                detail: Some(format!("{hostile}\n\nsecond paragraph [[i.md]]")),
+            }],
+        };
+        let body = render_markdown(&report, None);
+        let page = PagePath::new(REPORT_PATH).unwrap();
+        let links = ai_memory_wiki::extract_links(&body, &page);
+        assert!(links.is_empty(), "{links:?}\n{body}");
+
+        // Control: the same text unescaped does index, so the assertion
+        // above measures the escaping and not a blind extractor.
+        let raw = ai_memory_wiki::extract_links(hostile, &page);
+        assert_eq!(raw.len(), 7, "{raw:?}");
+        assert!(body.contains("- `notes/real.md`\n"), "{body}");
+    }
+
+    #[test]
+    fn code_span_fence_outlasts_every_backtick_run() {
+        assert_eq!(code_span("a.md"), "`a.md`");
+        assert_eq!(code_span("a`b"), "``a`b``");
+        assert_eq!(code_span("`a``"), "``` `a`` ```");
+        assert_eq!(code_span("a\nb"), "`a b`");
+    }
 
     /// The whole point of #426: an operator who never touched `[decay]`
     /// must see byte-identical behaviour. `0.6 / 0.02` is exactly 30.
@@ -1019,6 +1192,7 @@ mod tests {
             |path: &str, pinned: bool, frontmatter: &str, compacted: bool| DecayCandidate {
                 id: ai_memory_core::PageId::new(),
                 path: ai_memory_core::PagePath::new(path).unwrap(),
+                title: String::new(),
                 tier: Tier::Episodic,
                 pinned,
                 updated_at_us: sixty_days_ago,
@@ -1048,6 +1222,7 @@ mod tests {
         let candidate = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("sessions/2026-06-20.md").unwrap(),
+            title: "A session nobody reopened".into(),
             tier: Tier::Episodic,
             pinned: false,
             updated_at_us: sixty_days_ago,
@@ -1093,6 +1268,7 @@ mod tests {
         let candidates = vec![DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("sessions/old.md").unwrap(),
+            title: String::new(),
             tier: Tier::Episodic,
             pinned: false,
             updated_at_us: very_old,
@@ -1113,6 +1289,7 @@ mod tests {
         let a = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/a.md").unwrap(),
+            title: "Karpathy Wiki".into(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -1141,6 +1318,7 @@ mod tests {
         let a = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/a.md").unwrap(),
+            title: "Release  Notes".into(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -1153,6 +1331,7 @@ mod tests {
         };
         let b = DecayCandidate {
             path: ai_memory_core::PagePath::new("concepts/b.md").unwrap(),
+            title: " release notes ".into(),
             frontmatter_json: r#"{"title": " release notes "}"#.into(),
             ..a.clone()
         };
@@ -1169,6 +1348,7 @@ mod tests {
         let base = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/a.md").unwrap(),
+            title: String::new(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -1181,6 +1361,7 @@ mod tests {
         };
         let blank = DecayCandidate {
             path: ai_memory_core::PagePath::new("concepts/b.md").unwrap(),
+            title: "   ".into(),
             frontmatter_json: r#"{"title": "   "}"#.into(),
             ..base.clone()
         };
@@ -1198,6 +1379,7 @@ mod tests {
         let candidate = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/no-impl-without-test.md").unwrap(),
+            title: "Never ship code without a test".into(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -1226,6 +1408,7 @@ mod tests {
         let candidate = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("_rules/no-impl-without-test.md").unwrap(),
+            title: String::new(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -1251,6 +1434,7 @@ mod tests {
         let candidate = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/karpathy-wiki.md").unwrap(),
+            title: "Karpathy Wiki".into(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -1275,6 +1459,7 @@ mod tests {
         let expired_episodic = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("sessions/old.md").unwrap(),
+            title: String::new(),
             tier: Tier::Episodic,
             pinned: false,
             updated_at_us: very_old,
@@ -1288,6 +1473,7 @@ mod tests {
         let expired_rule = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("_rules/expired.md").unwrap(),
+            title: String::new(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: very_old,
@@ -1301,6 +1487,7 @@ mod tests {
         let live_page = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/live.md").unwrap(),
+            title: "Shared Title".into(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: Timestamp::now().as_microsecond(),
@@ -1314,6 +1501,7 @@ mod tests {
         let expired_duplicate = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/expired-dupe.md").unwrap(),
+            title: "Shared Title".into(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: very_old,
@@ -1338,6 +1526,7 @@ mod tests {
         let candidate = DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("concepts/ttl.md").unwrap(),
+            title: String::new(),
             tier: Tier::Semantic,
             pinned: false,
             updated_at_us: now_us,
@@ -1406,6 +1595,7 @@ mod tests {
         let candidates = vec![DecayCandidate {
             id: ai_memory_core::PageId::new(),
             path: ai_memory_core::PagePath::new("sessions/old.md").unwrap(),
+            title: String::new(),
             tier: Tier::Episodic,
             pinned: false,
             updated_at_us: very_old,

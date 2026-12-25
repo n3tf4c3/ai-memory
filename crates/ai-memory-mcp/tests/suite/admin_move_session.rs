@@ -32,6 +32,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
         .with_store_reader(store.reader.clone());
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -42,6 +43,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -152,6 +154,7 @@ async fn seed_session(
             cwd: Some(cwd.into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -171,6 +174,7 @@ async fn seed_session(
                     body: "do the thing".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -227,6 +231,7 @@ async fn seed_session(
         author_id: None,
         actor: ai_memory_core::ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     })
     .await
     .unwrap();
@@ -515,6 +520,7 @@ async fn move_session_page_collision_returns_409_and_leaves_source_intact() {
             expires_at: None,
             entities: vec![],
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -587,11 +593,13 @@ async fn move_session_pending_job_or_open_session_needs_force() {
                 body: "one more".into(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
             &Sanitizer::builtin(),
         ))
         .await
         .unwrap();
+    store.writer.end_session(sid, None).await.unwrap();
     assert!(
         store
             .writer
@@ -650,6 +658,7 @@ async fn move_session_pending_job_or_open_session_needs_force() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -768,6 +777,7 @@ async fn move_session_batch_stops_at_first_error_and_reports_progress() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1009,6 +1019,7 @@ async fn scatter_observations(
                     body: "landed in the wrong bucket".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -1118,6 +1129,7 @@ async fn move_session_rehome_of_open_session_needs_no_force() {
             cwd: Some("/repo/dst".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1171,6 +1183,7 @@ async fn rooted_in_dst_with_stray_page(
             cwd: Some("/repo/dst".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1190,6 +1203,7 @@ async fn rooted_in_dst_with_stray_page(
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();

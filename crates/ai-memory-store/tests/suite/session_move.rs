@@ -34,6 +34,7 @@ fn hook_session(id: SessionId, ws: WorkspaceId, proj: ProjectId) -> NewSession {
         cwd: Some("/repo/app".into()),
         actor_user: None,
         origin: None,
+        lineage: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn observation(session: &NewSession, kind: ObservationKind, body: &str) -> NewOb
         body: body.into(),
         importance: 5,
         file_path: None,
+        trust_class: None,
     }
 }
 
@@ -115,6 +117,7 @@ async fn a_replayed_recovery_session_end_stays_complete_after_its_session_moves(
         HookSessionAdmission::EndOpen {
             session,
             ingest: IngestObservationOutcome::Inserted(_),
+            ..
         } => session,
         other => panic!("the first recovery SessionEnd must be admitted: {other:?}"),
     };
@@ -343,6 +346,7 @@ fn page(ws: WorkspaceId, proj: ProjectId, path: &str, body: &str, entities: &[&s
         expires_at: None,
         entities: entities.iter().map(|name| (*name).to_owned()).collect(),
         evidence: Vec::new(),
+        trust_class: None,
     }
 }
 

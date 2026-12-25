@@ -6,7 +6,9 @@ use std::io::IsTerminal as _;
 use std::path::Path;
 
 use ai_memory_core::{ListManagedWorkstreamsRequest, ManagedWorkstreamSummary};
-use ai_memory_workstream::inspect_repository_fingerprints;
+use ai_memory_workstream::{
+    inspect_repository_fingerprints, inspect_repository_fingerprints_with_legacy,
+};
 use anyhow::{Context as _, Result};
 
 use super::show::terminal_text;
@@ -17,8 +19,15 @@ use crate::http_client::{ServerEndpoint, post_json};
 /// List workstreams that `run --workstream` can select in this checkout.
 pub async fn run(config: &Config, args: WorkstreamsArgs) -> Result<()> {
     let cwd = std::env::current_dir().context("getting managed workstream checkout")?;
-    let (workspace, project) =
-        super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
+    // An explicit ID replaces the project name, even outside a named checkout.
+    let (workspace, project) = if let Some(id) = args.project_id {
+        (
+            super::resolve_workspace(config, args.workspace.as_deref())?,
+            id.to_string(),
+        )
+    } else {
+        super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?
+    };
     let endpoint = ServerEndpoint::for_checkout(config).await?;
     let fingerprints = inspect_repository_fingerprints(&cwd)?;
     let project_id = if args.project_id.is_some() || args.project.is_some() {
@@ -69,13 +78,12 @@ pub async fn run(config: &Config, args: WorkstreamsArgs) -> Result<()> {
         result => result?,
     };
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&summaries)?);
+        let json = serde_json::to_string_pretty(&summaries)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
         return Ok(());
     }
-    print!(
-        "{}",
-        render_human(&config.i18n, &summaries, &workspace, &project)
-    );
+    let text = render_human(&config.i18n, &summaries, &workspace, &project);
+    crate::terminal::write_stdout(format_args!("{text}"))?;
     Ok(())
 }
 
@@ -92,8 +100,15 @@ pub(super) async fn list_for_checkout(
     limit: usize,
     project_id: Option<ai_memory_core::ProjectId>,
 ) -> Result<Vec<ManagedWorkstreamSummary>> {
-    let repository = inspect_repository_fingerprints(checkout)
+    let (repository, legacy) = inspect_repository_fingerprints_with_legacy(checkout)
         .context("inspecting managed workstream checkout")?;
+    let (legacy_repo_fingerprint, legacy_worktree_fingerprint) =
+        legacy.map_or((None, None), |legacy| {
+            (
+                Some(legacy.repo_fingerprint),
+                Some(legacy.worktree_fingerprint),
+            )
+        });
     post_json(
         endpoint,
         "/workstream/recent",
@@ -107,6 +122,8 @@ pub(super) async fn list_for_checkout(
             },
             repo_fingerprint: repository.repo_fingerprint,
             worktree_fingerprint: repository.worktree_fingerprint,
+            legacy_repo_fingerprint,
+            legacy_worktree_fingerprint,
             limit,
             offset: 0,
         },
@@ -123,8 +140,15 @@ pub(super) async fn list_all_for_checkout(
     checkout: &Path,
 ) -> Result<Vec<ManagedWorkstreamSummary>> {
     let i18n = &config.i18n;
-    let repository = inspect_repository_fingerprints(checkout)
+    let (repository, legacy) = inspect_repository_fingerprints_with_legacy(checkout)
         .context(i18n.text("cli-workstreams-inspecting-managed-workstream-checkout"))?;
+    let (legacy_repo_fingerprint, legacy_worktree_fingerprint) =
+        legacy.map_or((None, None), |legacy| {
+            (
+                Some(legacy.repo_fingerprint),
+                Some(legacy.worktree_fingerprint),
+            )
+        });
     let project_id =
         super::project_registry::project_binding(config, endpoint, workspace, project, checkout)?
             .map(|scope| scope.project_id);
@@ -138,6 +162,8 @@ pub(super) async fn list_all_for_checkout(
         },
         repo_fingerprint: repository.repo_fingerprint.clone(),
         worktree_fingerprint: repository.worktree_fingerprint.clone(),
+        legacy_repo_fingerprint,
+        legacy_worktree_fingerprint,
         limit: 100,
         offset: 0,
     };
@@ -263,7 +289,7 @@ fn humanize_age(i18n: &ai_memory_core::i18n::Localizer, raw: &str) -> String {
     let Ok(then) = raw.parse::<jiff::Timestamp>() else {
         return "unknown activity".to_owned();
     };
-    i18n.age((jiff::Timestamp::now() - then).get_seconds())
+    i18n.age((jiff::Timestamp::now() - then).as_secs())
 }
 
 #[cfg(test)]

@@ -571,6 +571,7 @@ impl From<ResolvedConfig> for ProviderConfig {
             // effort stays at each model's own default unless a future
             // flag threads it through.
             reasoning_effort: None,
+            temperature: None,
             // No operator header list here: `build_provider` still layers
             // the default user agent, which is what a gateway needs to
             // attribute harness traffic.
@@ -608,21 +609,25 @@ pub(crate) fn synthesise_observations(fx: &Fixture) -> Vec<Observation> {
     let session_id = SessionId::new();
     fx.observations
         .iter()
-        .map(|f| Observation {
-            id: ai_memory_core::ObservationId::new(),
-            session_id,
-            workspace_id,
-            project_id,
-            kind: f
+        .map(|f| {
+            let kind = f
                 .kind
                 .parse::<ObservationKind>()
-                .unwrap_or(ObservationKind::Other),
-            extension: None,
-            source_event: None,
-            title: f.title.clone(),
-            body: f.body.clone(),
-            importance: 5,
-            created_at: Timestamp::now(),
+                .unwrap_or(ObservationKind::Other);
+            Observation {
+                id: ai_memory_core::ObservationId::new(),
+                session_id,
+                workspace_id,
+                project_id,
+                kind,
+                extension: None,
+                source_event: None,
+                title: f.title.clone(),
+                body: f.body.clone(),
+                importance: 5,
+                created_at: Timestamp::now(),
+                trust_class: ai_memory_core::TrustClass::from_observation_kind(kind),
+            }
         })
         .collect()
 }
