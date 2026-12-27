@@ -1189,6 +1189,10 @@ candidate `(session_id, started_at, ended_at)` list to
 request (one transaction each) when the local batch is larger. The server is
 the only part that validates and writes.
 
+The CLI reads up to 16 pages of at most 4,096 events per transcript. If
+the reader cannot reach the end within that limit, the CLI skips the session
+so a partial time range cannot overwrite the stored dates.
+
 **Request.** `POST /admin/repair-session-times` takes `{"workspace",
 "project", "sessions": [{"session_id", "started_at_us", "ended_at_us"?}, ...],
 "confirm"?}`. `sessions` is capped at 2,000 entries per request so a malformed
@@ -1764,6 +1768,9 @@ Before #3070 it kept character references in a Markdown link destination
 verbatim, so `[R&D](notes/r&amp;d.md)` pointed at `notes/r&amp;d.md` while the
 web page opened `notes/r&d.md`. Before #3204 it skipped a labelled wikilink in
 a table cell, where the separator is escaped (`[[decisions/wal\|WAL mode]]`).
+Version 4 also recovers links with escaped punctuation in a Markdown
+destination, such as `[plan](notes/plan\(draft\).md)`, which the web UI
+already opened as `notes/plan(draft).md`.
 
 `serve` repairs this once per scanner version, in the background, right after
 startup. It walks the latest version of every page in every workspace and
